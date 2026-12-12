@@ -50,7 +50,7 @@ domains:
     title: "Large Language Models"
     mark: llm
     tracks:
-      - label: "LLM / Pretraining / Data"
+      - label: "LLM / Pre-training / Data"
         projects:
           - id: llm-data-repetition
             draft: false
