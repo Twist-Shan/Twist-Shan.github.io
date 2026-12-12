@@ -1,0 +1,1761 @@
+# Generative Modeling: From GANs to Diffusion, Flow Matching, and One-Step Generation
+
+2026-11-22 · [Interactive article](https://twist-shan.github.io/posts/2026/11/generative-modeling/)
+
+A GAN can turn noise into an image in one forward pass. Why did we spend years learning to generate images in hundreds of steps? And what do we have to learn to get back to one?
+
+Start with a much smaller job. Draw a number from a standard normal distribution. Move it so that half the outputs gather near $-2$ and half near $+2$. I’ll give the sampler the exact velocity at every point. Take one Euler step and **every single number lands at zero**.
+
+*[Explore the figure · Where did the two peaks go?](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-cover)*
+
+Follow the highlighted input, $z=1$. The correct initial velocity points left. Its destination lies to the right. Keep that change of direction in mind when we get to MeanFlow.
+
+For the example, let $Z\sim\mathcal N(0,1)$ and draw $X$ independently from the mixture below. The second argument of each Gaussian is its variance.
+
+$$
+p_{\rm data}=\tfrac12\mathcal N(-2,0.5^2)+\tfrac12\mathcal N(2,0.5^2).
+$$
+
+One exact way to generate a sample is to keep its percentile. If $\Phi$ is the standard normal CDF and $F$ is the target CDF, then $\Phi(Z)$ is uniform on $(0,1)$. So $T(Z)=F^{-1}(\Phi(Z))$ has CDF $F$, since $\Pr[T(Z)\le x]=\Pr[\Phi(Z)\le F(x)]=F(x)$. The input 1 sits at the 84.13th percentile. Its partner is about 2.238.
+
+For images we rarely have such a convenient map. Sections 1–5 look at what we can compute from an image, what we can sample, and where the gradient comes from. Sections 6–11 work out why the opening sampler fails. Sections 12–13 follow a patch through a network. Sections 14–19 ask what information makes a single pass enough.
+
+## Four ideas to remember
+
+1. **A distribution leaves the pairing open.** Reassigning the same images to different noise vectors changes a reconstruction loss while preserving the set of outputs.
+2. **Look at what the model can see.** The training code knows which image and which noise produced a noisy input. A model trained with squared error averages over the possibilities consistent with what it sees.
+3. **A tangent can point away from the destination.** The initial velocity, the displacement over an interval and the location of its endpoint answer different questions.
+4. **Draw the training graph twice.** First draw everything that produces a gradient. Then draw only the computation needed for a new sample. Much of the work in a one-step model can live in the first drawing.
+
+## Part I · Learning a distribution
+
+## 1. What makes a sample correct?
+
+Should $z=1$ always go to $2.238$?
+
+Give the opening sampler $-z$ in place of $z$. Since $-Z$ has the same standard normal distribution as $Z$, this new sampler produces exactly the same mixture. Yet at $z=1$ it gives $-2.238$. The two generators disagree on almost every input.
+
+A **pushforward** is the distribution of the output when we send random inputs through a map. We write $T_\#p_Z=p_X$. A **coupling** specifies the whole joint law of input and output, including which inputs go with which outputs. We just constructed two couplings with the same marginals.
+
+Try swapping the targets for a generator that already produces the right two values. With outputs $(-2,2)$, targets $(-2,2)$ give a mean squared error of zero. Reversing the targets gives $(4^2+4^2)/2=16$. Both batches still put half their mass at each peak.
+
+*[Explore the figure · Same points, different partners](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-pair)*
+
+### What would a regression learn?
+
+Draw a fresh, independent $X$ for every $Z$. For any input $z$, write $m(z)=\mathbb E[X\mid Z=z]$. Expand the square around that conditional mean.
+
+$$
+\begin{aligned}
+\mathbb E[(g(z)-X)^2\mid Z=z]
+&=(g(z)-m(z))^2+\operatorname{Var}(X\mid Z=z).
+\end{aligned}
+$$
+
+The cross term vanishes because $\mathbb E[m(z)-X\mid Z=z]=0$. The second term is fixed, so the [least-squares solution](https://arxiv.org/html/2506.02070v3) is $g(z)=m(z)$. Independence makes that mean zero for every input. The constant predictor scores $4+0.5^2=4.25$. A generator with exactly the right distribution scores **8.5** against independently drawn targets, because its variance adds another $4.25$.
+
+The loss actually prefers the collapsed generator. How could we get useful supervision from a pile of images? One answer is to cover up part of each image.
+
+## 2. Autoregressive models learn one conditional at a time
+
+Consider a two-pixel black-and-white image. Each pixel is equally likely to be black or white. The two agree 90% of the time. A model that independently flips two fair coins gets the brightness of each pixel exactly right and the agreement rate wrong by 40 percentage points.
+
+| First pixel | Second pixel | Data probability | Independent model |
+| --- | --- | ---: | ---: |
+| 0 | 0 | 0.45 | 0.25 |
+| 0 | 1 | 0.05 | 0.25 |
+| 1 | 0 | 0.05 | 0.25 |
+| 1 | 1 | 0.45 | 0.25 |
+
+Now flip one fair coin. Copy its value into the second pixel with probability $0.9$, otherwise flip the value. We get all four probabilities right. The second decision can use information created by the first.
+
+### The chain rule becomes a loss
+
+Choose an order for $d$ scalar values. Let $x_{<i}$ denote all the values before position $i$. For a prefix with positive probability, conditional probability gives $p(x_i\mid x_{<i})=p(x_{\le i})/p(x_{<i})$. Multiply the ratios and every intermediate prefix cancels.
+
+$$
+p(x)=p(x_1)\frac{p(x_1,x_2)}{p(x_1)}
+\cdots\frac{p(x_1,\ldots,x_d)}{p(x_1,\ldots,x_{d-1})}
+=\prod_{i=1}^d p(x_i\mid x_{<i}).
+$$
+
+This identity works for any ordering. A finite network with a local receptive field may find one order much easier to model than another. If each predicted conditional sums to one, summing the product backwards over $x_d,x_{d-1},\ldots,x_1$ also gives one. We have a normalized joint model.
+
+For a dataset of $N$ images, maximizing the likelihood of independent examples gives the following negative log-likelihood per image.
+
+$$
+\mathcal L(\theta)
+=-\frac1N\sum_{n=1}^N\sum_{i=1}^d
+\log p_\theta(x_i^{(n)}\mid x_{<i}^{(n)}).
+$$
+
+Why should this recover the right frequencies? Fix a prefix. If the true next-value distribution is $p$ and the prediction is $q$, add and subtract its entropy $H(p)=-\sum_j p_j\log p_j$.
+
+$$
+-\sum_j p_j\log q_j
+=H(p)+\underbrace{\sum_j p_j\log\frac{p_j}{q_j}}_{D_{\mathrm{KL}}(p\Vert q)}.
+$$
+
+The Kullback–Leibler divergence is nonnegative. On the support of $p$, apply $-\log u\ge 1-u$ to $u=q_j/p_j$ and sum with weights $p_j$. This gives a lower bound of $1-\sum_{j:p_j>0}q_j\ge0$. The minimum occurs at $q=p$. If a possible outcome gets probability zero, its log loss is infinite.
+
+With base-two logs our two-pixel model spends one bit on the first pixel and $-0.9\log_2 0.9-0.1\log_2 0.1\approx0.469$ bits on the second, on average. That comes to **0.7345 bits per dimension**. The independent model spends one bit per dimension. From a loss computed with natural logs, divide by $d\log 2$ to get the same units.
+
+### How does PixelCNN hide a pixel?
+
+Read a grayscale image from left to right, top to bottom. At the center of a $3\times3$ window the model can use the row above and the neighbor to its left. Change the selected pixel and inspect which entries can contribute to its prediction.
+
+*[Explore the figure · What can this convolution read?](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-ar)*
+
+The original PixelCNN uses [two masks, shown in Figure 2 and explained in §§3.4–3.5](https://arxiv.org/html/1601.06759v3). For a single channel, a one indicates an allowed connection.
+
+$$
+A=\begin{pmatrix}
+1&1&1\\1&0&0\\0&0&0
+\end{pmatrix},
+\qquad
+B=\begin{pmatrix}
+1&1&1\\1&1&0\\0&0&0
+\end{pmatrix}.
+$$
+
+Mask A excludes the center in the first layer. The feature there now contains only information from earlier pixels. Mask B can reuse that feature in every subsequent layer. By induction, the output at position $i$ still depends only on positions before $i$. An unmasked shortcut from the raw image to that output would break the argument.
+
+For RGB, the original model orders the colors within a pixel too. Green can use the current red value, and blue can use red and green. Each scalar intensity gets a 256-way categorical distribution. A language model applies the chain rule to the symbols selected by its [tokenizer](https://twist-shan.github.io/posts/2026/07/tokenization/). Here the image grid and the order of the colors give us the sequence.
+
+During training all the prefixes are in the observed image, so one masked forward pass can score them all. During sampling we have to create each prefix. Here is the whole loop for a binary model returning one logit per pixel. The input `u` holds independent uniform draws in an array of shape `[batch, height, width]`.
+
+```python
+import torch
+
+@torch.no_grad()
+def sample_binary(model, u):
+    x = torch.zeros_like(u)
+    for row in range(x.size(1)):
+        for col in range(x.size(2)):
+            logits = model(x[:, None])[:, 0, row, col]
+            x[:, row, col] = (u[:, row, col] < logits.sigmoid()).to(x.dtype)
+    return x
+```
+
+I would test the mask by filling the unknown part of the image with ones instead of zeros. With the model in evaluation mode, the next logit should stay fixed. A second question is whether every **allowed** pixel can reach the output. Stacking small masked convolutions leaves a blind spot above and to the right. [Gated PixelCNN](https://arxiv.org/html/1606.05328v2) separates the rows above from the current row into two stacks (Figure 1). On unconditional CIFAR-10, Table 1 reports a test loss of 3.03 bits per dimension, compared with the published PixelCNN result of 3.14. The gap of 0.11 adds up to about 338 bits per $32\times32$ RGB image.
+
+That left-to-right decision gave us a way to coordinate two pixels. What if both pixels could see a shared random variable before either one was drawn?
+
+## 3. What does a variational autoencoder put in its latent code?
+
+Our two peaks have a simple latent explanation. Draw $Z\sim\mathcal N(0,1)$. Its sign chooses the peak. Add an independent Gaussian perturbation of standard deviation $0.5$.
+
+$$
+p(x\mid z)=\mathcal N\big(x\mid 2\operatorname{sign}(z),0.5^2\big).
+$$
+
+The two signs are equally probable, so integrating out $Z$ recovers our mixture. Knowing only the sign explains $4$ of the $4.25$ units of variance. We can also reason in reverse. For a given observation $x$, Bayes' rule gives the posterior odds
+
+$$
+\frac{\Pr(Z>0\mid x)}{\Pr(Z<0\mid x)}
+=\frac{\exp(-(x-2)^2/(2\cdot0.5^2))}
+{\exp(-(x+2)^2/(2\cdot0.5^2))}
+=\exp(16x).
+$$
+
+At $x=0$ either sign is equally plausible. Already at $x=0.25$ the odds are about 55 to 1. The observation tells us a great deal about the sign and nothing about the magnitude of $Z$.
+
+### A decoder for sampling and an encoder for inference
+
+A variational autoencoder (VAE) replaces the hand-written choice of peaks with a learned conditional distribution $p_\theta(x\mid z)$. The **decoder** specifies its parameters. For example, a convolutional network might predict the mean of a Gaussian for each pixel using the same latent code. Sampling a new image takes a prior draw $z\sim p(z)$ followed by a draw from the decoder.
+
+To score a training image we need to account for every code that could have produced it.
+
+$$
+p_\theta(x)=\int p(z)\,p_\theta(x\mid z)\,dz.
+$$
+
+For a complex decoder only a small fraction of prior draws may explain $x$ well. The **encoder** $q_\phi(z\mid x)$ learns to put mass on plausible codes. Follow the two ways a code can arrive at the decoder.
+
+*[Explore the figure · Two routes into the same decoder](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-vae)*
+
+### Deriving the evidence lower bound
+
+For one fixed image, abbreviate the encoder as $q(z)$. Start with the divergence from this encoder to the model's true posterior. Substitute $p_\theta(z\mid x)=p_\theta(x,z)/p_\theta(x)$.
+
+$$
+\begin{aligned}
+D_{\mathrm{KL}}(q\Vert p_\theta(z\mid x))
+&=\mathbb E_q[\log q(z)-\log p_\theta(z\mid x)]\\
+&=\log p_\theta(x)-\mathbb E_q[\log p_\theta(x,z)-\log q(z)].
+\end{aligned}
+$$
+
+The subtracted expectation is the evidence lower bound, or ELBO. Expand the joint density into prior and likelihood to obtain [Kingma and Welling's equations 2–3](https://arxiv.org/html/1312.6114v11).
+
+$$
+\begin{aligned}
+\mathcal L_{\mathrm{ELBO}}(x)
+&=\mathbb E_q[\log p_\theta(x\mid z)]
+-D_{\mathrm{KL}}(q\Vert p(z))\\
+&=\log p_\theta(x)-D_{\mathrm{KL}}(q\Vert p_\theta(z\mid x))\\
+&\le \log p_\theta(x).
+\end{aligned}
+$$
+
+There are **two different KL divergences** here. We pay the first one in the loss. It charges the encoder for moving away from the prior. The second measures the gap to the log evidence, and it vanishes when the encoder matches the true posterior. In the two-peak example, a positive $x$ reweights the two halves of the standard normal differently. A single Gaussian encoder cannot represent the resulting jump in density at zero. Even with a perfect decoder, the bound can be loose.
+
+If the encoder returned the prior for every image, it could eliminate the first penalty. What would this cost? In our example a decoder using squared error would lose access to the sign and the best reconstruction error would rise from $0.25$ to $4.25$. A sufficiently expressive autoregressive decoder might already predict a pixel well using earlier pixels alone. Then there may be little incentive to use the latent code. When the approximate posterior falls back to the prior and the decoder ignores the code, we call it [**posterior collapse**](https://arxiv.org/abs/1901.05534v2).
+
+### Differentiating through the sample
+
+Suppose the encoder returns a mean $\mu$ and a log variance $\ell$ in each latent coordinate. Set $\sigma=\exp(\ell/2)$ elementwise. The reparameterization trick is to sample independent noise once and put the parameters in a differentiable transformation.
+
+$$
+\epsilon\sim\mathcal N(0,I),\qquad
+z=\mu_\phi(x)+\sigma_\phi(x)\odot\epsilon.
+$$
+
+The mean and covariance of this draw are $\mu$ and $\operatorname{diag}(\sigma^2)$. For a differentiable reconstruction cost $f(z)$, holding the draw fixed gives $\partial f/\partial\mu_j=\partial f/\partial z_j$ and $\partial f/\partial\ell_j=(\partial f/\partial z_j)\sigma_j\epsilon_j/2$. When differentiation and expectation commute, averaging these derivatives estimates the gradient of the expected cost.
+
+We can integrate the prior penalty exactly. In one coordinate $q=\mathcal N(\mu,\sigma^2)$ and $p=\mathcal N(0,1)$. The normalizing constants leave $-\log\sigma$.
+
+$$
+\begin{aligned}
+\mathbb E_q\log\frac{q(z)}{p(z)}
+&=-\log\sigma-\frac{\mathbb E_q[(z-\mu)^2]}{2\sigma^2}
++\frac{\mathbb E_q[z^2]}{2}\\
+&=\frac12\big(\mu^2+\sigma^2-1-\log\sigma^2\big).
+\end{aligned}
+$$
+
+Independence across coordinates turns the log density ratio into a sum. A coordinate with $\mu=1$ and $\sigma=0.5$ costs about $0.818$ nats. A coordinate with the prior's own mean and variance costs zero.
+
+For binary images, a decoder with independent Bernoulli outputs given $z$ yields the following one-sample estimate of the negative ELBO. Both the pixel terms and the latent terms are summed per image before taking the batch mean.
+
+```python
+import torch
+import torch.nn.functional as F
+
+def vae_loss(x, encoder, decoder, eps):
+    mu, logvar = encoder(x)              # [batch, latent_dim]
+    z = mu + (0.5 * logvar).exp() * eps  # eps is standard normal
+    pixel = F.binary_cross_entropy_with_logits(decoder(z), x, reduction="none")
+    nll = pixel.flatten(1).sum(1)
+    kl = 0.5 * (mu.square() + logvar.exp() - 1 - logvar).sum(1)
+    return (nll + kl).mean()
+```
+
+If we average the pixel loss over a $28\times28$ image while keeping the latent sum, the KL term becomes 784 times stronger relative to reconstruction. A Gaussian decoder with fixed variance $\tau^2$ instead contributes $\|x-\mu_\theta(z)\|^2/(2\tau^2)$ plus a constant. This regression can predict different peaks because the encoder uses $x$ to choose the training code. That is exactly the information missing in Section 1.
+
+## 4. How does a normalizing flow keep track of probability?
+
+The VAE decoder could explain one image with many codes. Now require a differentiable, invertible map $x=T_\theta(z)$ between spaces of equal dimension, with a differentiable inverse. Every image gets one code. To evaluate its density we need the volume occupied by nearby codes.
+
+In one dimension the opening map satisfies $F(T(z))=\Phi(z)$. Differentiation gives $p_X(T(z))T'(z)=p_Z(z)$. At zero the Gaussian input is at its peak, while the target has a deep valley. There $T(0)=0$ and
+
+$$
+T'(0)=\frac{p_Z(0)}{p_X(0)}
+=\frac{1/\sqrt{2\pi}}{2e^{-8}/\sqrt{2\pi}}
+=\frac{e^8}{2}\approx1490.
+$$
+
+A tiny interval near zero stretches enormously. The same probability is spread over more space, leaving very little density between the peaks.
+
+### The determinant in the likelihood
+
+Near $z$, the map acts like its Jacobian $J_T(z)$. A small box of volume $dz$ becomes a parallelepiped of volume $|\det J_T(z)|\,dz$ to first order. Equating its probability before and after the map gives
+
+$$
+\log p_\theta(x)=\log p_Z(z)-\log|\det J_T(z)|,
+\qquad z=T_\theta^{-1}(x).
+$$
+
+For a composition $h_0=z$, $h_k=T_k(h_{k-1})$, $h_K=x$, the chain rule multiplies the Jacobians. Determinants multiply too, so the log corrections add.
+
+$$
+\log p_\theta(x)=\log p_Z(z)-\sum_{k=1}^K\log|\det J_{T_k}(h_{k-1})|.
+$$
+
+This is a **normalizing flow**. For likelihood training, run an observed image through the inverse layers in reverse order. If the implementation returns the log determinant of each inverse, add it. The inverse Jacobian has reciprocal determinant, which accounts for the sign change.
+
+### An inverse without inverting a neural network
+
+Split the input into two parts $a,b$. An affine coupling layer in [Real NVP, §3.2](https://arxiv.org/html/1605.08803v3) leaves the first part unchanged and uses it to transform the second.
+
+$$
+\begin{aligned}
+u&=a,& w&=e^{s(a)}\odot b+h(a),\\
+a&=u,& b&=e^{-s(u)}\odot(w-h(u)).
+\end{aligned}
+$$
+
+With scalars, take $s(a)=a\log 2$ and $h(a)=a$. The input $(1,2)$ maps to $(1,5)$. The first output tells us to subtract one and divide by two to recover the second input.
+
+*[Explore the figure · A reversible change of coordinates](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-coupling)*
+
+The unchanged coordinates make the Jacobian block triangular.
+
+$$
+J_T=\begin{pmatrix}
+I & 0\\
+\partial w/\partial a & \operatorname{diag}(e^{s(a)})
+\end{pmatrix},
+\qquad
+\log|\det J_T|=\sum_j s_j(a).
+$$
+
+For $(1,2)$ the volume doubles and the log density drops by $\log 2$. The expensive derivatives of $s$ and $h$ occur only in the lower-left block, which drops out of the determinant. Both functions can be ordinary neural networks.
+
+Repeatedly leaving the same half untouched would preserve its original distribution forever. [Glow, Figure 3](https://arxiv.org/html/1807.03039v2) mixes the channels with an invertible $1\times1$ convolution. The same matrix $A$ acts independently at all $H\times W$ spatial sites, giving a block-diagonal Jacobian and a log determinant of $HW\log|\det A|$. In the authors' CIFAR-10 comparison over three seeds, learned channel mixing reached lower negative log-likelihood than reversal or a fixed random permutation with both additive and affine coupling layers.
+
+### What does a density assign to an eight-bit image?
+
+One point has zero probability under a continuous density. Treat each integer image $x$ as the unit cell $x+[0,1)^d$. The discrete probability is its integrated density. For a positive density $q(u\mid x)$ over that cell's offsets, insert $q/q$ and apply Jensen's inequality.
+
+$$
+\begin{aligned}
+\log P_\theta(x)
+&=\log\int_{[0,1)^d}p_\theta(x+u)\,du\\
+&=\log\mathbb E_q\left[\frac{p_\theta(x+u)}{q(u\mid x)}\right]\\
+&\ge\mathbb E_q[\log p_\theta(x+u)-\log q(u\mid x)].
+\end{aligned}
+$$
+
+Uniform dequantization sets $q=1$ inside the unit cube. Learning $q$ gives another instance of the VAE bound, with the subpixel offset as the latent variable. [Table 2 of Flow++](https://arxiv.org/html/1902.00275v2) gives a useful comparison on unconditional CIFAR-10 at 400 epochs. The authors adjusted model widths to keep parameter counts close. Their full model scored 3.165 bits per dimension. Replacing the coupling with an affine one gave 3.200, and switching to uniform dequantization gave 3.292. At this intermediate checkpoint, how they modeled the fraction of a pixel value mattered more than the choice of coupling.
+
+### From a stack of layers to a continuous flow
+
+Shrink each update to $x_{t+\Delta t}=x_t+\Delta t\,v(x_t,t)+o(\Delta t)$. We start at noise at $t=0$ and end at data at $t=1$. Assume a smooth field with unique trajectories in both time directions. The local Jacobian is $I+\Delta t\,J_v+o(\Delta t)$. In the determinant expansion only diagonal terms contribute at first order, since any nonidentity permutation moves at least two indices.
+
+$$
+\log\det(I+\Delta t\,J_v)
+=\log(1+\Delta t\,\operatorname{tr}J_v+O(\Delta t^2))
+=\Delta t\,\operatorname{tr}J_v+O(\Delta t^2).
+$$
+
+Divide the log density change by $\Delta t$ and take the limit. This gives the [continuous change of variables formula](https://arxiv.org/html/1806.07366v5).
+
+$$
+\frac{d}{dt}\log p_t(x_t)=-\operatorname{tr}J_v(x_t,t)
+=-\nabla\cdot v(x_t,t).
+$$
+
+This derivative follows a moving point. For sampling we can simply integrate its velocity. Evaluating likelihood also requires tracking the divergence. Later we'll see how flow matching learns a velocity field using regression. First, can we train a generator with no explicit likelihood at all?
+
+## 5. Where does a GAN get its gradient?
+
+Round each sample to one of the two peaks. Suppose a generator produces only the left peak. On a balanced batch of real and generated examples, half the real points and all the generated points land on the left. A point there has only a one-in-three chance of being real. A point on the right must be real.
+
+A **generative adversarial network** (GAN) turns this observation into a learning problem. The generator $G_\theta$ turns noise into samples. A discriminator $D_\psi$ tries to tell which samples came from the dataset. The generator can differentiate the discriminator's answer with respect to the sample it produced.
+
+### What does the optimal discriminator know?
+
+Write $p$ for the data density and $q$ for the generator density, both with respect to a common measure. With equal class probabilities, the [original GAN objective in equation 1](https://arxiv.org/html/1406.2661v1) is twice the expected log probability of the correct binary label.
+
+$$
+\min_G\max_D V(G,D)
+=\min_G\max_D
+\left(\mathbb E_{X\sim p}\log D(X)
++\mathbb E_Z\log(1-D(G(Z)))\right).
+$$
+
+Fix the generator. Replacing $G(Z)$ by a draw from $q$ lets us optimize the discriminator separately at each $x$, provided it has enough capacity. With $d=D(x)$, we maximize $p(x)\log d+q(x)\log(1-d)$. Its first and second derivatives are
+
+$$
+\frac{p(x)}{d}-\frac{q(x)}{1-d},
+\qquad
+-\frac{p(x)}{d^2}-\frac{q(x)}{(1-d)^2}.
+$$
+
+The second is negative in the interior wherever either density is positive. Solving for the optimum, including the boundary cases where just one density vanishes, gives
+
+$$
+D^*(x)=\frac{p(x)}{p(x)+q(x)}.
+$$
+
+When both are positive, its logit is $\log p(x)-\log q(x)$. We can estimate a density ratio by training a classifier, even when evaluating the generator's own density would be difficult.
+
+Now put $m=(p+q)/2$. Substituting the best discriminator into the game gives
+
+$$
+\begin{aligned}
+V(G,D^*)&=\mathbb E_p\log\frac{p}{2m}
++\mathbb E_q\log\frac{q}{2m}\\
+&=-2\log 2+D_{\mathrm{KL}}(p\Vert m)+D_{\mathrm{KL}}(q\Vert m)\\
+&=-\log 4+2D_{\mathrm{JS}}(p,q).
+\end{aligned}
+$$
+
+The Jensen–Shannon divergence is the average of the two KL terms above. Both vanish exactly when $p=q$, at which point a balanced classifier can only guess. This calculation describes a game with the discriminator optimized for each generator. In code, we usually give the discriminator a small number of updates before asking it for feedback.
+
+### Two gradients for a rejected sample
+
+Let $a(x)$ be the discriminator logit and $D(x)=\operatorname{sigmoid}(a(x))$. Since $dD/da=D(1-D)$, the two common generator losses have simple derivatives.
+
+$$
+\begin{aligned}
+\frac{d}{da}\log(1-D)&=-D,\\
+\frac{d}{da}[-\log D]&=D-1.
+\end{aligned}
+$$
+
+For a fake example with $D=0.01$, the minimax loss gives $-0.01$ and the **non-saturating** loss gives $-0.99$. Both encourage a larger logit. The second passes a much larger signal back through the classifier. Following one noise draw through that second loss, we get
+
+$$
+\nabla_\theta \ell_G
+=(D(x)-1)\,J_{G_\theta}(z)^\top \nabla_x a(x),
+\qquad x=G_\theta(z).
+$$
+
+Even a large scalar coefficient needs a useful spatial gradient. If the classifier is locally flat around every generated sample, it offers little help in finding the missing peak.
+
+*[Explore the figure · Where does the gradient stop?](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-gan)*
+
+Here is the distinction I look for when reading a GAN training loop. In the discriminator update, generated images are fixed inputs. In the generator update, the discriminator's parameters are fixed, but we still need its derivative with respect to the image. The following PyTorch functions take a discriminator that returns logits. The softplus function $\log(1+e^a)$ evaluates $-\log(1-D)$ stably.
+
+```python
+import torch.nn.functional as F
+
+def discriminator_loss(D, real, fake):
+    return F.softplus(-D(real)).mean() + F.softplus(D(fake.detach())).mean()
+
+def generator_loss(D, fake):
+    return F.softplus(-D(fake)).mean()
+```
+
+Apply the discriminator update first. Then freeze its parameters, evaluate the updated discriminator on the connected generator output, backpropagate the second loss into the generator, and re-enable the discriminator parameters. Wrapping the second discriminator call in `torch.no_grad()` would also cut the path to the image.
+
+### Counting missing modes
+
+When many inputs yield very similar outputs, a handful of samples can look excellent even as whole groups disappear. [Metz et al.](https://arxiv.org/html/1611.02163v4) made this form of **mode collapse** countable. They put a random MNIST digit in each color channel, creating 1,000 possible triples. A pretrained digit classifier read each channel of 25,600 generated images per evaluation. A triple counted as covered after one appearance.
+
+The authors let the generator anticipate several future discriminator updates by differentiating through them. For the small convolutional models in their half-size discriminator setting, Table 1 reports the following means and standard errors.
+
+| Discriminator updates unrolled | Distinct triples out of 1,000 | KL from generated triples to uniform |
+| ---: | ---: | ---: |
+| 0 | 628.0 ± 140.9 | 2.58 ± 0.751 |
+| 1 | 523.6 ± 55.77 | 2.44 ± 0.26 |
+| 5 | 732.0 ± 44.98 | 1.66 ± 0.09 |
+| 10 | 817.4 ± 37.91 | 1.43 ± 0.12 |
+
+The first two rows illustrate why both columns are useful. The mean number of observed triples falls while the estimated distribution moves a little closer to uniform by KL. A single rare appearance affects coverage just as much as a thousand appearances. The frequency-sensitive measure can distinguish them. The authors also found that larger models could cover all 1,000 triples without unrolling.
+
+Every row still uses a single generator pass at inference. The extra computation goes into obtaining a training signal. What could we ask a network to predict if we wanted to supply that signal ourselves?
+
+## Part II · Diffusion models
+
+## 6. How much noise is left?
+
+Take a training image, hide it under some Gaussian noise, and ask a network to predict the noise you just drew. You already have the label. The interesting part of [DDPM](https://arxiv.org/pdf/2006.11239v2#page=2) is how a prediction about one image at one noise level gives you a generative model.
+
+### Jump straight to a training example
+
+Let $Y_0=X$ be clean data. At step $k$ draw a fresh standard Gaussian $\xi_k$, independently of everything so far. Pick $0<\beta_k<1$ and write $\alpha_k=1-\beta_k$. The forward chain is
+
+$$
+Y_k=\sqrt{\alpha_k}\,Y_{k-1}+\sqrt{\beta_k}\,\xi_k.
+$$
+
+The square roots keep a standard Gaussian input standard Gaussian. To see how much of a particular image survives, expand two steps.
+
+$$
+Y_2=\sqrt{\alpha_2\alpha_1}\,X
++\sqrt{\alpha_2\beta_1}\,\xi_1+\sqrt{\beta_2}\,\xi_2.
+$$
+
+The last two terms are independent Gaussians. Their variances add to $\alpha_2(1-\alpha_1)+1-\alpha_2=1-\alpha_2\alpha_1$. In general, set
+
+$$
+\bar\alpha_k=\prod_{i=1}^k\alpha_i,\qquad
+a_k=\sqrt{\bar\alpha_k},\qquad b_k=\sqrt{1-\bar\alpha_k},
+\qquad \bar\alpha_0=1.
+$$
+
+If the noise variance at $k-1$ is $b_{k-1}^2$, the next one is $\alpha_k b_{k-1}^2+\beta_k=1-\bar\alpha_k$. Induction gives the whole conditional distribution.
+
+$$
+q(y_k\mid x)=\mathcal N(y_k\mid a_kx,b_k^2 I),
+\qquad Y_k\mid X=x\ \overset{d}{=}\ a_kx+b_kZ,
+\quad Z\sim\mathcal N(0,I).
+$$
+
+So training at step 743 requires one random draw. The target $Z$ summarizes all 743 noise injections. In the full chain the last increment $\xi_{743}$ contributes a fraction $\beta_{743}/b_{743}^2$ of the conditional noise variance.
+
+Hold the image and $Z$ fixed and change $k$. Watch how the same target can be nearly invisible in the input at one end and fill most of it at the other. The usual schedule SNR is $a_k^2/b_k^2$ for unit signal variance. For our two peaks, $\operatorname{Var}(X)=2^2+0.5^2=4.25$, so the actual ratio of signal variance to noise variance is $4.25a_k^2/b_k^2$.
+
+*[Explore the figure · Signal and noise](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-noise)*
+
+### What would we do if we knew the clean image?
+
+At sampling time we have $y_k$ and want $y_{k-1}$. During training we have a useful extra piece of information, $x$. Write $u=y_{k-1}$. For $k\ge2$, Bayes' rule gives
+
+$$
+\begin{aligned}
+q(u\mid y_k,x)&\propto q(y_k\mid u)\,q(u\mid x),\\
+-2\log q(u\mid y_k,x)
+&=\frac{\|y_k-\sqrt{\alpha_k}u\|^2}{\beta_k}
+ +\frac{\|u-a_{k-1}x\|^2}{b_{k-1}^2}+C.
+\end{aligned}
+$$
+
+Collect terms in $u$. The coefficient of $\|u\|^2$ is the precision $P$ and the linear term is $-2u^\top h$, where
+
+$$
+P=\frac{\alpha_k}{\beta_k}+\frac{1}{b_{k-1}^2}
+ =\frac{b_k^2}{\beta_k b_{k-1}^2},
+\qquad
+h=\frac{\sqrt{\alpha_k}}{\beta_k}y_k+
+\frac{a_{k-1}}{b_{k-1}^2}x.
+$$
+
+Completing the square gives $P\|u-h/P\|^2$ up to a constant. The posterior is Gaussian with variance $1/P$ per coordinate and mean $h/P$.
+
+$$
+\begin{aligned}
+\tilde\beta_k&=\beta_k\frac{b_{k-1}^2}{b_k^2},\\
+\tilde\mu_k(y_k,x)&=
+\frac{a_{k-1}\beta_k}{b_k^2}x+
+\frac{\sqrt{\alpha_k}\,b_{k-1}^2}{b_k^2}y_k.
+\end{aligned}
+$$
+
+Now substitute $x=(y_k-b_k z)/a_k$. Since $a_k=\sqrt{\alpha_k}a_{k-1}$ and $\beta_k+\alpha_k b_{k-1}^2=b_k^2$, the coefficient of $y_k$ reduces to $1/\sqrt{\alpha_k}$. This is where the noise label enters the reverse step.
+
+$$
+\tilde\mu_k=\frac{1}{\sqrt{\alpha_k}}
+\left(y_k-\frac{\beta_k}{b_k}z\right),
+\qquad
+\mu_\theta(y_k,k)=\frac{1}{\sqrt{\alpha_k}}
+\left(y_k-\frac{\beta_k}{b_k}\epsilon_\theta(y_k,k)\right).
+$$
+
+Under squared error the best noise predictor is $\mathbb E[Z\mid Y_k=y_k]$. The mean above is affine in $z$, so inserting this prediction averages $\tilde\mu_k$ over possible clean images. By iterated expectation we get exactly $\mathbb E[Y_{k-1}\mid Y_k=y_k]$. The full reverse conditional is a *mixture* of Gaussians, one for each possible clean image. DDPM fits it with a single Gaussian per step.
+
+### Where the weight on each noise level comes from
+
+Give the model a standard Gaussian prior $p(y_K)$ and transitions $p_\theta(y_{k-1}\mid y_k)$. For a fixed image $x$, insert the forward chain as an importance distribution, then apply Jensen's inequality to $-\log$.
+
+$$
+\begin{aligned}
+-\log p_\theta(x)
+&=-\log\mathbb E_{q(y_{1:K}\mid x)}
+\left[\frac{p_\theta(x,y_{1:K})}{q(y_{1:K}\mid x)}\right]\\
+&\le \mathbb E_q\left[
+\log \frac{q(y_{1:K}\mid x)}{p_\theta(x,y_{1:K})}\right].
+\end{aligned}
+$$
+
+Factor the numerator backwards using the Markov property. With the clean image fixed, $y_k$ separates $y_{k-1}$ from the later noisy states.
+
+$$
+\begin{aligned}
+q(y_{1:K}\mid x)&=q(y_K\mid x)\prod_{k=2}^K q(y_{k-1}\mid y_k,x),\\
+p_\theta(x,y_{1:K})&=p(y_K)\prod_{k=1}^K p_\theta(y_{k-1}\mid y_k).
+\end{aligned}
+$$
+
+Pair terms at equal indices inside the log. Each expected log ratio under the numerator gives a KL divergence. The decoder at $k=1$ has no matching numerator, leaving its negative log probability. The bound for this image becomes
+
+$$
+\begin{aligned}
+L(x)&=L_K(x)+\sum_{k=2}^K L_{k-1}(x)+L_0(x),\\
+L_K(x)&=D_{\mathrm{KL}}\big(q(y_K\mid x)\,\|\,p(y_K)\big),\\
+L_{k-1}(x)&=\mathbb E_{q(y_k\mid x)}
+ D_{\mathrm{KL}}\big(q(u\mid y_k,x)\,\|\,p_\theta(u\mid y_k)\big),\\
+L_0(x)&=-\mathbb E_{q(y_1\mid x)}\log p_\theta(x\mid y_1).
+\end{aligned}
+$$
+
+For the prior term, use $Y_K=a_Kx+b_KZ$. The expected squared distance from the prior mean is $a_K^2\|x\|^2+d b_K^2$ in $d$ dimensions. Under its own standardized coordinates the forward Gaussian has expected squared norm $d$. The normalizing constants contribute $-d\log b_K$, giving
+
+$$
+L_K(x)=\tfrac12\big[a_K^2\|x\|^2+d(b_K^2-1-\log b_K^2)\big].
+$$
+
+This is constant during training with a fixed schedule. For the middle terms take a fixed model covariance $\sigma_k^2 I$. Under the posterior,
+
+$$
+\mathbb E\|u-\mu_\theta\|^2
+=d\tilde\beta_k+\|\tilde\mu_k-\mu_\theta\|^2.
+$$
+
+The cross term vanishes since $u-\tilde\mu_k$ has mean zero. Subtracting the two Gaussian log densities and taking expectations gives
+
+$$
+\begin{aligned}
+D_{\mathrm{KL}}
+&=\frac d2\left(\frac{\tilde\beta_k}{\sigma_k^2}
+ -1-\log\frac{\tilde\beta_k}{\sigma_k^2}\right)
+ +\frac{\|\tilde\mu_k-\mu_\theta\|^2}{2\sigma_k^2},\\
+L_{k-1}(x)&=C_k+
+\underbrace{\frac{\beta_k^2}{2\sigma_k^2\alpha_k b_k^2}}_{w_k}
+\mathbb E_Z\|Z-\epsilon_\theta(a_kx+b_kZ,k)\|^2.
+\end{aligned}
+$$
+
+At $k=1$ the clean value is known given $x$. For a continuous Gaussian decoder, $x-\mu_\theta(y_1,1)=\sqrt{\beta_1/\alpha_1}(\epsilon_\theta-Z)$, giving weight $\beta_1/(2\sigma_1^2\alpha_1)$. For 8-bit images scaled to $[-1,1]$, [DDPM §3.3](https://arxiv.org/pdf/2006.11239v2#page=4) integrates the decoder density over each pixel bin. With $\Phi$ the standard Gaussian CDF and $\mu_i$ the predicted mean for coordinate $i$, the bin probability is
+
+$$
+\Phi\left(\frac{x_i+1/255-\mu_i}{\sigma_1}\right)
+-\Phi\left(\frac{x_i-1/255-\mu_i}{\sigma_1}\right).
+$$
+
+The outer bins extend to infinity on the open side. Add the negative logs across coordinates to obtain the reconstruction cost for this draw of $y_1$.
+
+### Which loss would you implement?
+
+Ho et al. used a simpler alternative. Draw $k$ uniformly from $1$ to $K$, treat the first step as another noise prediction task, and give each level the same weight.
+
+$$
+L_{\mathrm{simple}}=
+\mathbb E_{k,X,Z}\|Z-\epsilon_\theta(a_kX+b_k Z,k)\|^2.
+$$
+
+This changes where the shared network spends its capacity. For example, with $\sigma_k^2=\beta_k$ the original weight is $\beta_k/(2\alpha_k b_k^2)$. Near the clean end the small denominator can give fine reconstruction details considerable weight.
+
+### Reading the image-quality column
+
+The [Fréchet Inception Distance](https://arxiv.org/abs/1706.08500v6), or FID, compares Gaussian fits to the features of real and generated images. Let their empirical means be $m_r,m_g$ and covariances $C_r,C_g$. The squared transport distance between these fitted Gaussians is
+
+$$
+\begin{aligned}
+\mathrm{FID}&=\|m_r-m_g\|^2+\operatorname{tr}(C_r+C_g-2K),\\
+K&=(C_r^{1/2}C_gC_r^{1/2})^{1/2}.
+\end{aligned}
+$$
+
+In one dimension the covariance term reduces to $s_r^2+s_g^2-2s_rs_g=(s_r-s_g)^2$ for standard deviations $s_r,s_g$. Our two-peak distribution has the same mean and variance as one Gaussian with variance $4.25$. Comparing those two distributions with the raw coordinate as the only feature would give zero, even though the peaks disappeared. Looking at mode coverage alongside a feature statistic helps catch this kind of failure. FID-50K uses 50,000 generated samples.
+
+On unconditional CIFAR-10, [DDPM Tables 1 and 2](https://arxiv.org/html/2006.11239v2) let us compare two noise predictors. With the variational objective and fixed isotropic variance, FID was **13.51**. With the simplified objective it was **3.17**. Lower FID means the generated and reference sets have closer feature statistics. The test negative log-likelihood bounds went the other way, from 3.70 to 3.75 bits per dimension. The choice of weighting shows up differently in sample quality and coding cost.
+
+At generation time, start with a standard Gaussian draw. The following sampler takes the fixed variance schedule as input and returns the final decoder mean, as in [DDPM Algorithm 2](https://arxiv.org/html/2006.11239v2).
+
+```python
+from math import sqrt
+import torch
+
+@torch.no_grad()
+def sample_ddpm(model, z, beta, sigma):
+    # beta and sigma are 1-indexed sequences of Python floats.
+    # z is the initial Gaussian tensor. model accepts an integer step.
+    abar = [1.0]
+    for rate in beta[1:]:
+        abar.append(abar[-1] * (1 - rate))
+    y = z
+    for k in range(len(beta) - 1, 0, -1):
+        eps = model(y, k)
+        mean = (y - beta[k] * eps / sqrt(1 - abar[k])) / sqrt(1 - beta[k])
+        y = mean + sigma[k] * torch.randn_like(y) if k > 1 else mean
+    return y
+```
+
+One training example used one network call. One sample now uses $K$. How much of that cost was actually specified by the loss?
+
+## 7. Can the same denoiser take a different route?
+
+Imagine making two movies of the same image disappearing into noise. In the first, use the DDPM chain. In the second, draw **one** $Z$ and reuse it in every frame, $Y_k=a_kX+b_kZ$. Pause either movie at frame $k$. Given $X=x$, both have the same Gaussian distribution. Play a few frames and the difference is obvious. In the second movie the same grain pattern persists as it gets stronger.
+
+The simplified loss picks a single frame. Its entire training triple $(Y_k,k,Z)$ has the same law in both movies, taking $Z$ to be the standardized cumulative noise at the selected frame. This is the freedom that [DDIM §§3–4](https://arxiv.org/html/2010.02502v4) exploits.
+
+*[Explore the figure · DDIM and DDPM](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-ddim)*
+
+### Build a joint distribution one jump at a time
+
+Choose a less noisy frame $j<k$. Given $x$ and $y_k$, recover the standardized residual $e_k=(y_k-a_kx)/b_k$. Under $q(y_k\mid x)$ it is standard Gaussian. Mix it with an independent standard Gaussian $\xi$ to form
+
+$$
+Y_j=a_jx+\sqrt{b_j^2-\sigma_{k\to j}^2}\,e_k+
+\sigma_{k\to j}\xi.
+$$
+
+The two noise variances add to $b_j^2$. Thus integrating out $Y_k$ recovers $q(y_j\mid x)$ for every $0\le\sigma_{k\to j}\le b_j$. With $\sigma_{k\to j}=0$, we recover the second movie exactly.
+
+For a grid $0=k_0<k_1<\cdots<k_M=K$, start at $q(y_K\mid x)$ and multiply the jump conditionals in descending order.
+
+$$
+q_\sigma(y_{k_1},\ldots,y_{k_M}\mid x)
+=q(y_K\mid x)\prod_{i=2}^M
+q_\sigma(y_{k_{i-1}}\mid y_{k_i},x).
+$$
+
+Each factor preserves the required single-frame distribution by the calculation above. In the forward direction, the process generally remembers $x$. For example, in the shared-noise movie, observing $y_j$ alone leaves the image and noise ambiguous. If we also know $x$, every later frame is fixed. This dependence on the initial image is what makes the process non-Markovian in the noisy state alone.
+
+### How much randomness should we add back?
+
+The original DDPM chain supplies a useful reference. Collapse its forward steps from $j$ to $k$ and write $A=\bar\alpha_k/\bar\alpha_j$. The same variance calculation as before gives
+
+$$
+q(y_k\mid y_j)=\mathcal N(y_k\mid \sqrt A\,y_j,(1-A)I).
+$$
+
+In the posterior calculation replace $\alpha_k$ by $A$, $\beta_k$ by $1-A$, and $b_{k-1}$ by $b_j$. The posterior variance becomes $(1-A)b_j^2/b_k^2$. DDIM scales its standard deviation by a knob $\eta$.
+
+$$
+\sigma_{k\to j}=\eta\,\frac{b_j}{b_k}\sqrt{1-A},
+\qquad 0\le\eta\le1.
+$$
+
+At $\eta=1$ the retained residual has coefficient
+
+$$
+\sqrt{b_j^2-\sigma_{k\to j}^2}
+=\frac{b_j}{b_k}\sqrt{b_k^2-(1-A)}
+=\frac{\sqrt A\,b_j^2}{b_k}.
+$$
+
+Multiplying this by $e_k$ and collecting terms gives the DDPM posterior mean on the coarser grid. At $\eta=0$ all randomness comes from the starting draw.
+
+For generation, we have only the current noisy frame. One network call gives $\hat z=\epsilon_\theta(y_k,k)$ and hence $\hat x=(y_k-b_k\hat z)/a_k$. Plug these two estimates into the jump.
+
+$$
+y_j=
+\underbrace{a_j\hat x}_{\text{clean estimate}}
++\underbrace{\sqrt{b_j^2-\sigma_{k\to j}^2}\,\hat z}_{\text{retained direction}}
++\underbrace{\sigma_{k\to j}\xi}_{\text{fresh noise}}.
+$$
+
+Try $a_k=0.6$, $b_k=0.8$ and $y_k=1$. Suppose the model predicts $\hat z=-0.1245$. We'll compute that number from the two peaks in a moment. The clean estimate is $(1+0.8\times0.1245)/0.6\approx1.83267$. Jump to $a_j=0.8$, $b_j=0.6$. Deterministic DDIM gives $0.8\times1.83267-0.6\times0.1245\approx1.3914$. With $\eta=1$ the update becomes $1.4241+0.4961\,\xi$. Both use the same network output. A jump all the way to $j=0$ just returns $1.83267$.
+
+```python
+from math import sqrt
+import torch
+
+@torch.no_grad()
+def sample_ddim(model, z, abar, grid, eta=0.0):
+    # abar[0] = 1. The other entries are decreasing positive floats.
+    if not 0 <= eta <= 1 or grid[0] != len(abar) - 1 or grid[-1] != 0:
+        raise ValueError("Check eta and the endpoints of the grid")
+    y = z
+    for k, j in zip(grid, grid[1:]):
+        if j >= k:
+            raise ValueError("The grid must decrease strictly")
+        eps = model(y, k)
+        bk, bj = sqrt(1 - abar[k]), sqrt(1 - abar[j])
+        clean = (y - bk * eps) / sqrt(abar[k])
+        A = abar[k] / abar[j]
+        sd = eta * bj / bk * sqrt(1 - A)
+        direction = sqrt(max(0, bj**2 - sd**2)) * eps
+        y = sqrt(abar[j]) * clean + direction
+        if sd > 0:
+            y = y + sd * torch.randn_like(y)
+    return y
+```
+
+The argument preserving each frame used the actual clean $x$ and residual $e_k$. A denoiser trained with squared error returns conditional averages. On a long jump the uncertainty around those averages can be large. If the input is completely independent of the image, the best clean estimate for our two peaks is again zero. A deterministic sampler still needs a good way to cover the distance.
+
+### What did fewer steps cost?
+
+[DDIM Table 1](https://arxiv.org/html/2010.02502v4) varies the sampling grid and randomness while keeping the same CIFAR-10 model trained on 1,000 noise levels. Here are the reported FIDs for $32\times32$ images.
+
+| Sampling steps | 10 | 20 | 50 | 100 | 1,000 |
+| --- | --- | --- | --- | --- | --- |
+| Deterministic DDIM, $\eta=0$ | 13.36 | 6.84 | 4.67 | 4.16 | 4.04 |
+| Posterior variance, $\eta=1$ | 41.07 | 18.36 | 8.01 | 5.78 | 4.73 |
+| Larger variance, $\hat\sigma=\sqrt{1-A}$ | 367.43 | 133.37 | 32.72 | 9.99 | 3.17 |
+
+Read down the 20-step column, then down the 1,000-step column. The larger variance gives the lowest reported FID at full length and the highest at 20 steps. Changing the grid changes how much fresh noise the remaining denoising calls can handle.
+
+## 8. Why can a deterministic sampler work?
+
+A random walk and a smooth curve look completely different when you follow one point. If we draw a million starting points and take a histogram at each instant, can both processes produce the same sequence of histograms? To see how, we first need to read a density gradient from the denoiser.
+
+### From noise prediction to the score
+
+Use $s$ for continuous time running from clean data at $0$ toward noise at $1$. At one fixed time, write $Y_s=aX+bZ$ with $a=a(s)$ and $b=b(s)>0$. Let $p_s$ be its density. The **score** $S_s(y)=\nabla_y\log p_s(y)$ points uphill in log density. We can differentiate the Gaussian kernel even when the clean data distribution is available only through samples.
+
+$$
+\begin{aligned}
+p_s(y)&=\int q_s(y\mid x)\,dP_X(x),\\
+\nabla_y q_s(y\mid x)&=-\frac{y-ax}{b^2}q_s(y\mid x),\\
+S_s(y)&=\int -\frac{y-ax}{b^2}
+  \frac{q_s(y\mid x)}{p_s(y)}\,dP_X(x)\\
+&=-\frac{1}{b}\mathbb E[Z\mid Y_s=y].
+\end{aligned}
+$$
+
+The fraction on the third line converts the clean data distribution into the posterior given $y$. Multiplying by $b^2$ and rearranging gives the clean estimate too, for $a>0$.
+
+$$
+\hat z^*(y,s)=-bS_s(y),\qquad
+\hat x^*(y,s)=\frac{y+b^2 S_s(y)}{a}.
+$$
+
+Let's recover the negative noise prediction from the last section. Write $X=2C+0.5U$, where $C$ is equally likely to be $+1$ or $-1$ and $U$ is an independent standard Gaussian. Given $C$, the noisy point has mean $mC$ with $m=2a$ and variance $V=a^2/4+b^2$. The log odds of the right peak are
+
+$$
+\log\frac{P(C=1\mid y)}{P(C=-1\mid y)}
+=\frac{(y+m)^2-(y-m)^2}{2V}
+=\frac{2my}{V}.
+$$
+
+Hence $\mathbb E[C\mid y]=(e^{2my/V}-1)/(e^{2my/V}+1)=\tanh(my/V)$. Average the two component scores $(mC-y)/V$ with these posterior weights.
+
+$$
+S_s(y)=\frac{m\tanh(my/V)-y}{V}.
+$$
+
+At $a=0.6$, $b=0.8$, the right peak is centered at $1.2$ and $V=0.73$. A point at $y=1$ belongs to that component with probability $0.9640$. Its score is $+0.1556$, so its predicted noise is $-0.8\times0.1556\approx-0.1245$. An observation slightly to the left of the likely peak suggests a small negative perturbation.
+
+### Shrink a DDPM step
+
+Set $\beta_k=\beta(s)h$ for a small time interval $h$. Expanding $\sqrt{1-\beta(s)h}$ to first order gives
+
+$$
+Y_{s+h}-Y_s=-\tfrac12\beta(s)Y_s h+
+\sqrt{\beta(s)}\,\sqrt h\,\xi+O(h^2).
+$$
+
+A Brownian increment over $h$ has the law of $\sqrt h\,\xi$. In the limit we get the variance-preserving SDE of [Song et al., §3.4](https://arxiv.org/html/2011.13456v2),
+
+$$
+dY_s=f(Y_s,s)\,ds+g(s)\,dW_s,\qquad
+f(y,s)=-\tfrac12\beta(s)y,\quad g(s)=\sqrt{\beta(s)}.
+$$
+
+The discrete product $\bar\alpha_k$ also has a limit. Sum $\log(1-\beta(s)h)=-\beta(s)h+O(h^2)$ over the grid and exponentiate.
+
+$$
+a(s)=\exp\left(-\tfrac12\int_0^s\beta(r)\,dr\right),
+\qquad b(s)^2=1-a(s)^2.
+$$
+
+The forward drift contracts the cloud while Brownian motion spreads it. When $a(1)$ is small, $p_1$ is close to a standard Gaussian. We'll use the exact $p_1$ as the starting law in the derivation.
+
+### Reverse the random walk
+
+Consider a smooth drift $f$ and a scalar diffusion coefficient $g$ depending only on time. To keep the signs straight, use **generation time** $t=1-s$ increasing from noise to data. We want the law of $Y_{s-h}$ given $Y_s=y$. The forward transition is known, so we can derive this law locally by Bayes' rule.
+
+First compute how a density changes during one forward step. For a smooth test function $\phi$ with compact support, Taylor-expand $\phi(y+\Delta Y)$ and average over the random increment. Its mean is $fh+o(h)$ and its second moment matrix is $g^2 h I+o(h)$. The quadratic term contributes half the trace of the Hessian, written $\tfrac12\Delta\phi$.
+
+$$
+\mathbb E[\phi(Y_{s+h})\mid Y_s=y]
+=\phi(y)+h\left(f\cdot\nabla\phi+\tfrac12g^2\Delta\phi\right)(y)+o(h).
+$$
+
+Integrate against $p_s$. Moving the first derivative onto $fp_s$ by integration by parts gives a minus sign. Moving two derivatives onto $p_s$ gives a plus sign. Since this holds for every $\phi$, the density satisfies the Fokker–Planck equation
+
+$$
+\partial_s p_s=\mathcal L_s^*p_s,\qquad
+\mathcal L_s^*p=-\nabla\cdot(fp)+\tfrac12g^2\Delta p.
+$$
+
+So one forward step takes any smooth density $p$ to $p+h\mathcal L_s^*p+o(h)$. Call this operation $T_h$ for the interval $[s-h,s]$. Apply it to a weighted density to run Bayes' rule backwards. If $K_h(y\mid u)$ is the forward transition density, then
+
+$$
+\begin{aligned}
+\mathbb E[\phi(Y_{s-h})\mid Y_s=y]
+&=\frac{\int K_h(y\mid u)\phi(u)p_{s-h}(u)\,du}{p_s(y)}\\
+&=\frac{T_h(\phi p_{s-h})(y)}{p_s(y)}.
+\end{aligned}
+$$
+
+Insert $p_{s-h}=p_s-h\mathcal L_s^*p_s+o(h)$. The numerator becomes
+
+$$
+\phi p_s+h\big[\mathcal L_s^*(\phi p_s)-\phi\mathcal L_s^*p_s\big]+o(h).
+$$
+
+Expand the bracket. In the drift term the derivatives falling on $fp_s$ cancel. In the diffusion term use $\Delta(\phi p)=\phi\Delta p+2\nabla\phi\cdot\nabla p+p\Delta\phi$. Dividing by $p_s(y)>0$ leaves
+
+$$
+\frac{\mathcal L_s^*(\phi p_s)-\phi\mathcal L_s^*p_s}{p_s}
+=\big(-f+g^2 S_s\big)\cdot\nabla\phi+\tfrac12g^2\Delta\phi.
+$$
+
+Compare with the forward Taylor expansion. The coefficient of $\nabla\phi$ is the new drift. The coefficient of $\Delta\phi$ leaves the Brownian variance unchanged. Thus the reverse process $R_t$ obeys
+
+$$
+dR_t=\left[-f(R_t,s)+g(s)^2 S_s(R_t)\right]dt
++g(s)\,d\bar W_t,\qquad s=1-t.
+$$
+
+This is [Eq. 6 of the score SDE paper](https://arxiv.org/html/2011.13456v2) written with a positive sampling increment $dt$. The factor of two in the product rule is why the stochastic reverse drift gets the full $g^2 S_s$.
+
+### Remove the Brownian motion and keep the density
+
+For generation write $\rho_t=p_{1-t}$. Reversing the clock in the forward density equation yields
+
+$$
+\begin{aligned}
+\partial_t\rho_t
+&=\nabla\cdot(f\rho_t)-\tfrac12g^2\Delta\rho_t\\
+&=-\nabla\cdot\left[\left(-f+\tfrac12g^2 S_s\right)\rho_t\right].
+\end{aligned}
+$$
+
+The second line uses $\rho_t S_s=\nabla\rho_t$. An ODE with velocity $v$ transports density by $\partial_t\rho=-\nabla\cdot(v\rho)$, exactly the forward calculation above with no Brownian term. We can read off a deterministic sampler, the **probability flow ODE** of [Song et al., Eq. 13 and Appendix D](https://arxiv.org/html/2011.13456v2).
+
+$$
+\frac{dR_t}{dt}=-f(R_t,s)+\tfrac12g(s)^2 S_s(R_t).
+$$
+
+Why half? In the reverse SDE, the score drift contributes $-g^2\Delta\rho_t$ to the density change. Fresh Brownian noise contributes $+\tfrac12g^2\Delta\rho_t$, leaving $-\tfrac12g^2\Delta\rho_t$. In the ODE the drift alone must supply that remainder.
+
+Follow one path, then compare the density slices. With the exact score, the same initial law and well-posed dynamics, both samplers have density $p_{1-t}$ at every $t$. A rerun of the SDE from one fixed starting point can land somewhere else. The ODE assigns that point a unique trajectory.
+
+*[Explore the figure · Probability flow ODE and reverse SDE](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-sde)*
+
+With a learned score and a finite grid, the numerical results can differ. [Song et al., Table 1](https://arxiv.org/html/2011.13456v2) report five sampling runs on CIFAR-10 with a discrete DDPM model. For the variance-preserving process, the probability flow predictor gave FID $3.59\pm0.04$ at 1,000 steps and $3.23\pm0.03$ at 2,000. Spending the latter budget on 1,000 predictor steps and 1,000 stochastic correction steps gave $3.06\pm0.03$. The spreads are standard deviations across sampling runs.
+
+### Where deterministic DDIM fits
+
+There is a short way to see the ODE hiding in the discrete update. Take $\eta=0$, divide the DDIM jump by $a_j$, and substitute the clean estimate. In coordinates $u=y/a$ and noise scale $\lambda=b/a$,
+
+$$
+u_j=u_k+(\lambda_j-\lambda_k)\hat z.
+$$
+
+For the variance-preserving process, use the ODE on the forward clock $s$. Since $a'=-\beta a/2$, $b'=\beta a^2/(2b)$ and $S_s=-\hat z^*/b$,
+
+$$
+\begin{aligned}
+\frac{dy}{ds}&=-\tfrac12\beta y+\frac{\beta}{2b}\hat z^*,\\
+\frac{d(y/a)}{ds}&=\frac{\beta}{2ab}\hat z^*,\\
+\frac{d(b/a)}{ds}&=\frac{\beta(a^2+b^2)}{2ab}=\frac{\beta}{2ab}.
+\end{aligned}
+$$
+
+Divide the last two derivatives to get $du/d\lambda=\hat z^*$. Deterministic DDIM is an Euler step in these coordinates, moving toward smaller $\lambda$ with the network's estimate of the slope. This also explains why the time grid matters.
+
+We arrived at a velocity field by adding noise, learning a score and reversing the density evolution. If the object we want is a velocity, can we construct training examples with arrows attached and fit it directly?
+
+## Part III · Flow matching
+
+## 9. Which arrow should a flow follow?
+
+Take a noisy point halfway through the trip from noise to data. There are many ways to have arrived there. On one training pair you might be heading right at speed 3. On another you might be heading left at speed 1. The program constructing the pair knows which arrow to draw. A network given only position and time has to choose a single arrow.
+
+For example, the pairs $(Z,X)=(-1,2)$ and $(1,0)$ both pass through $0.5$ at $t=1/2$. If these were the only possibilities and equally likely, the best squared-error prediction would be $(3-1)/2=1$. The density near $0.5$ gains and loses particles according to their **net flux**. That is exactly where an average velocity is useful.
+
+### From individual particles to a density
+
+Write $Y_t$ for a differentiable random path and $p_t$ for its density. We can choose the entire path in advance. In the opening example $Y_t=(1-t)Z+tX$, and every pair travels with constant velocity $\dot Y_t=X-Z$. Define the velocity visible to a sampler as
+
+$$
+v(x,t)=\mathbb E[\dot Y_t\mid Y_t=x].
+$$
+
+To see why this velocity works, imagine measuring how much probability lies in a region. Replace its sharp boundary with a smooth test function $h$ of compact support, close to one inside and zero outside. Differentiate its average, condition on position, then integrate by parts.
+
+$$
+\begin{aligned}
+\frac{d}{dt}\int h(x)p_t(x)\,dx
+ &=\mathbb E[\nabla h(Y_t)^\top\dot Y_t]\\
+ &=\int \nabla h(x)^\top v(x,t)p_t(x)\,dx\\
+ &=-\int h(x)\nabla\!\cdot(p_tv)(x,t)\,dx .
+\end{aligned}
+$$
+
+The boundary term vanishes because $h$ is zero far away. For integrable speeds allowing differentiation under the expectation, this gives the continuity equation in its weak form. With smooth densities we can write it pointwise.
+
+$$
+\partial_t p_t+\nabla\!\cdot(p_tv)=0.
+$$
+
+A particle following the ODE $\dot y_t=v(y_t,t)$ satisfies the same calculation. With the same starting distribution and uniqueness of the continuity equation, for example under a spatially Lipschitz field with suitable growth, its law is $p_t$ at every time. The ODE is free to change which particle ends up with which image. Only the density at each instant entered the proof.
+
+### How the training loss finds that velocity
+
+Let $U=\dot Y_t$ and $V=v(Y_t,t)$. For fixed $t$, insert $V$ into the error of a network $f=f_\theta(Y_t,t)$.
+
+$$
+\begin{aligned}
+\mathbb E\|f-U\|^2
+  &=\mathbb E\|f-V\|^2+\mathbb E\|V-U\|^2\\
+  &\quad+2\mathbb E[(f-V)^\top(V-U)].
+\end{aligned}
+$$
+
+The last expectation vanishes. Once we condition on $Y_t$, the factor $f-V$ is known and $\mathbb E[V-U\mid Y_t]=0$. The middle term measures ambiguity among the possible arrows. It is independent of $\theta$ for our fixed path. Average over training times and the practical regression loss has the same parameter gradient as regression onto the inaccessible marginal field. This is the useful part of [Lipman et al., Theorems 1–2](https://arxiv.org/html/2210.02747v2).
+
+For a general conditional path one can first average the particle velocities given a condition, such as the clean image, and then average over conditions given $Y_t$. The tower property gives the same $V$. For our straight pairs, the whole training target fits into a subtraction.
+
+```python
+def flow_loss(model, x, z, t):
+    # x and z have shape [B, ...]. The network takes t of shape [B].
+    a = t.reshape(len(t), *([1] * (x.ndim - 1)))
+    y = (1 - a) * z + a * x
+    return (model(y, t) - (x - z)).square().mean()
+```
+
+This code evaluates the network at a randomly chosen time. It never solves the ODE to construct the target. The solver enters when we want a fresh sample.
+
+### Solving the opening example by hand
+
+Write $X=2C+E/2$, with $C$ equally likely to be $-1$ or $+1$ and $E,Z$ independent standard Gaussians independent of $C$. Conditional on $C$, the interpolated position is Gaussian with mean $2tC$ and variance $q=(1-t)^2+t^2/4$. Take the log ratio of the two component likelihoods.
+
+$$
+\log\frac{\Pr(C=1\mid Y_t=x)}{\Pr(C=-1\mid Y_t=x)}
+=\frac{(x+2t)^2-(x-2t)^2}{2q}=\frac{4tx}{q}.
+$$
+
+The difference in posterior probabilities is $\mathbb E[C\mid Y_t=x]=\tanh(2tx/q)$. Within one component, $U=X-Z$ has mean $2C$ and covariance $t/4-(1-t)$ with $Y_t$. The Gaussian regression formula follows by subtracting the linear projection of $U$ onto $Y_t$ so that the remaining jointly Gaussian residual has zero covariance and is independent. Thus
+
+$$
+\begin{aligned}
+\mathbb E[U\mid x,C]&=2C+\frac{5t/4-1}{q}(x-2tC),\\
+v(x,t)&=\frac{(5t/4-1)x+2(1-t)\tanh(2tx/q)}{q}.
+\end{aligned}
+$$
+
+*[Explore the figure · Who passed through this point?](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-field)*
+
+At the start the two components are equally plausible for **every** $z$. We get $v(z,0)=-z$, so a single Euler update gives $z+v(z,0)=0$. This is the same mean that showed up in Section 1. Here it appears even with a perfect velocity field.
+
+Now take two steps from 1. The first step takes us to $0.5$. At this point the posterior has changed. The right component gets probability $1/(1+\exp(-3.2))\approx0.961$. The new velocity is about $2.349$, bringing us to $1.675$. Missing that second look costs us the entire split into two peaks.
+
+## 10. What changes when we pair the endpoints again?
+
+The training segments in Section 9 are straight. The generated path from 1 turns around. To see how both can be true, draw the segments for many pairs on top of one another, then replace all the velocities at each time and position by a single arrow. When segments cross, an ODE with a unique solution cannot send two particles through the same point at the same time and then let them leave in different directions.
+
+[Rectified Flow, Figure 2](https://arxiv.org/html/2209.03003v1) shows how to use this change of pairing. Solve the first field once to obtain endpoints $(A,B)=(Z,\phi_1(Z))$. Discard the original pairing with $X$. Draw new straight segments $(1-t)A+tB$ and train a second field with target $B-A$. This procedure is called **reflow**.
+
+*[Explore the figure · Three ways to connect the same distributions](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-reflow)*
+
+In one dimension an order-preserving flow between continuous positive densities must preserve ranks. The mass to the left of a particle is fixed, so $F_t(y_t)=\Phi(z)$. Differentiating gives $\partial_t F_t(y_t)+p_t(y_t)\dot y_t=0$, which is also what we get from integrating the continuity equation from the far left. At $t=1$ the endpoint is precisely $T(z)$ from the opening.
+
+Now pair each $z$ with $T(z)$. For $z_1<z_2$ both the start and the end of the first segment lie below the second. Every convex combination keeps that order. The position at time $t$ identifies the pair, so the conditional velocity has no ambiguity. A perfect second field gives $v_2(z,0)=T(z)-z$. From 1 it points right at speed $1.238$, and a single step lands at $2.238$.
+
+### A transport cost that cannot increase
+
+There is a useful higher-dimensional statement, too. Take any convex cost $c$ on displacements. Write $S_t$ for the first ODE trajectory and $Y_t$ for the training segment. Integrals over $[0,1]$ are averages. Apply Jensen's inequality first in time and then to the conditional expectation.
+
+$$
+\begin{aligned}
+\mathbb E\,c(S_1-S_0)
+&=\mathbb E\,c\left(\int_0^1 v(S_t,t)\,dt\right)\\
+&\le \int_0^1 \mathbb E\,c(v(S_t,t))\,dt\\
+&=\int_0^1\mathbb E\,c(\mathbb E[X-Z\mid Y_t])\,dt\\
+&\le\mathbb E\,c(X-Z).
+\end{aligned}
+$$
+
+The equality between the middle lines uses matching time marginals. The argument assumes exact transport and finite expectations. It bounds the cost of the new pairing. The one-dimensional rank argument supplied the additional structure that made the second field exactly straight.
+
+### What did changing the path buy in an image model?
+
+The [Flow Matching paper, Table 1 and §6.1](https://arxiv.org/html/2210.02747v2) compares two weighted flow-matching runs with a shared U-Net architecture on **unconditional ImageNet 64 × 64**. The OT row uses a straight conditional Gaussian path with small terminal noise. Its name refers to transport conditional on the image. A global optimal assignment between a batch of noises and a batch of images would be a separate choice.
+
+| Training path | Negative log likelihood, bits/dim | FID | Mean function evaluations |
+| --- | ---: | ---: | ---: |
+| Diffusion | 3.33 | 16.88 | 187 |
+| Conditional OT | 3.31 | 14.45 | 138 |
+
+The authors used an adaptive ODE solver. It asked for 49 fewer evaluations on average on the OT path at their chosen tolerance. A curve can be visually straight and still change speed along its length. A solver must resolve that change, too.
+
+## 11. What should the network predict?
+
+A sampler asks for a velocity. An image network might have a much easier time returning an estimate of the clean image. The conversion between the two fits on one line. The consequences for training take a few more.
+
+Let $Y_t=\alpha_t X+\sigma_t Z$ with independent Gaussian noise $Z$. Write $m=\mathbb E[X\mid Y_t=y]$ and $e=\mathbb E[Z\mid Y_t=y]$. Conditioning both the position and its derivative gives a two-by-two system, one copy for each coordinate.
+
+$$
+\begin{pmatrix}y\\v\end{pmatrix}
+=\begin{pmatrix}\alpha&\sigma\\\dot\alpha&\dot\sigma\end{pmatrix}
+\begin{pmatrix}m\\e\end{pmatrix},
+\qquad D=\alpha\dot\sigma-\dot\alpha\sigma .
+$$
+
+When $D\ne0$, eliminating one unknown at a time gives
+
+$$
+m=\frac{\dot\sigma y-\sigma v}{D},\qquad
+e=\frac{\alpha v-\dot\alpha y}{D}.
+$$
+
+The Gaussian identity in Section 8 gives $s_t(y)=\nabla_y\log p_t(y)=-e/\sigma$ for $\sigma>0$. Substituting $m=(y-\sigma e)/\alpha$ into the velocity gives a score-based representation at interior times.
+
+$$
+v=\frac{\dot\alpha}{\alpha}y+
+\left(\frac{\dot\alpha}{\alpha}\sigma^2-\sigma\dot\sigma\right)s_t(y).
+$$
+
+This is the bridge back to diffusion. For independent Gaussian perturbations, knowing the score at a noise level also tells us how to move along the chosen path. The schedule sets both coefficients.
+
+### One tensor, three losses
+
+On our linear path, $\alpha=t$ and $\sigma=1-t$, hence $D=-1$. The clean estimate is $m=y+(1-t)v$ and the noise estimate is $e=y-tv$. In particular a clean-image head $f_\theta$ gives the velocity $(f_\theta-y)/(1-t)$. With a training pair, $X-Z=(X-y)/(1-t)$, so subtracting cancels $y$ exactly.
+
+$$
+\begin{aligned}
+\|\widehat v-(X-Z)\|^2&=\frac{\|f_\theta-X\|^2}{(1-t)^2},\\
+\|\widehat e-Z\|^2&=\frac{t^2}{(1-t)^2}\|f_\theta-X\|^2.
+\end{aligned}
+$$
+
+*[Explore the figure · One clean prediction error](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-weight)*
+
+At $t=0.9$, a velocity loss multiplies the clean squared error by 100. At $t=0.5$ the multiplier is 4. Changing the head, changing the loss, and changing the distribution of training times are three decisions. If the sampling density is $\rho(t)$, the clean error under velocity loss contributes in proportion to $\rho(t)/(1-t)^2$.
+
+For sampling with a clean-image head, an Euler step of length $h$ is $y\leftarrow y+h(f_\theta-y)/(1-t)$. If the step runs all the way to time 1, it returns $f_\theta$ directly. Evaluate the field at the **left** endpoint to avoid dividing by zero. A velocity head has no such conversion at the endpoint. The field here means the derivative of our path. In diffusion code, a variable named `v_prediction` can instead mean a rotated noise and image pair, so it pays to check the two coefficients.
+
+A useful test is to form $y$ and the exact pair target $u=X-Z$ in code. Verify that $y+(1-t)u=X$ and $y-tu=Z$ before replacing $u$ with a model output. The [companion](https://twist-shan.github.io/posts/2026/11/generative-modeling/generative_modeling.py) checks both identities and solves the opening example using the analytic field.
+
+## Part IV · Image architectures
+
+## 12. Where does a prompt enter the model?
+
+Ask for *a small red boat beneath a stone bridge*. Somewhere in the network a spatial feature should be able to pick out “red”, another should retrieve “stone”, and both should change as the scene becomes clearer. Time and text tell the model rather different things. Every patch shares a noise level. Different patches can attend to different words.
+
+### Follow one location through a U-Net
+
+The denoising network takes a noisy image or latent grid, a time and an optional condition. Its main prediction has the same spatial dimensions as the grid. A U-Net gets a large receptive field by reducing resolution on the way down. On the way back up, a skip connection supplies features that still know precisely where an edge was.
+
+Consider an illustrative stage with 64 channels on a $32\times32$ grid. Downsampling by two in each spatial direction and doubling the channels produces $16\times16\times128$. That is half as many activations. After processing the coarser grid, upsample and project back to 64 channels. Concatenating the saved features gives $32\times32\times128$. A convolution can mix the two descriptions at each location. The [MIT notes, Figure 15](https://arxiv.org/html/2506.02070v3) show this repeated at several resolutions.
+
+*[Explore the figure · One trip through a latent U-Net](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-unet)*
+
+Where does time go? One common choice evaluates a bank of pairs $(\sin \omega_i t,\cos \omega_i t)$ and feeds them through an MLP. This lets each residual block obtain a vector of channel scales and shifts from the same scalar. For a feature $H$ at location $j$ and channel $k$, a block can compute
+
+$$
+\widetilde H_{jk}=(1+\gamma_k(t))\,\operatorname{Norm}(H)_{jk}+\beta_k(t).
+$$
+
+The time-dependent numbers are broadcast over $j$. The output still varies with location through the normalized feature.
+
+### Where compression happens
+
+In Section 3 we generated from a VAE by drawing a prior sample and running the decoder. [Latent Diffusion, §§3.1–3.3](https://arxiv.org/html/2112.10752v2) separates learning a useful compression from learning to sample the codes. First an autoencoder learns to encode and reconstruct images. Then a diffusion model learns the distribution of the encoded training data. The authors explore both KL regularization and vector quantization.
+
+Take a $256\times256\times3$ image and an encoder with spatial compression factor 8 and four output channels. The code has $32\times32\times4=4{,}096$ scalars, down from $196{,}608$. That is a factor of 48 in the number of scalars. To estimate the runtime we would also need channel widths, layer counts and the cost of attention.
+
+In training, the clean endpoint passed to the noising code is now the scaled latent. In generation, we initialize a noisy latent, make the repeated updates there, undo any latent scaling and run the decoder once. If a fine inscription is already illegible after encoding and decoding the original image, I would inspect that round trip before changing the sampler.
+
+### Words as keys and values
+
+Flatten one intermediate grid to $H\in\mathbb R^{N\times d_h}$ and let a text encoder produce $C\in\mathbb R^{M\times d_c}$. A single cross-attention head projects these separately. The common key and query width is $d$.
+
+$$
+\begin{aligned}
+Q&=HW_Q,\qquad K=CW_K,\qquad V=CW_V,\\
+A_{ji}&=\frac{\exp(q_j^\top k_i/\sqrt d)}
+{\sum_{\ell=1}^M\exp(q_j^\top k_\ell/\sqrt d)},\\
+O_j&=\sum_{i=1}^M A_{ji}V_i .
+\end{aligned}
+$$
+
+There are $N$ queries and $M$ text keys. Each of the $N$ rows sums to one over the words. A spatial feature can therefore retrieve a mixture of text values and keep its location. With $32^2$ locations and 77 text positions, the matrix has 78,848 entries per head. Spatial self-attention at the same resolution has 1,048,576.
+
+### How strongly should the prompt steer the next update?
+
+During training, randomly replace the condition with a null token. At inference, evaluate both branches at **the same state and time**. Call the two scores $s_c$ and $s_\varnothing$. Bayes' rule gives
+
+$$
+\begin{aligned}
+\nabla_y\log p_t(c\mid y)
+&=\nabla_y\log p_t(y\mid c)-\nabla_y\log p_t(y)\\
+&=s_c-s_\varnothing .
+\end{aligned}
+$$
+
+The term $\log p(c)$ disappears on differentiation. [Classifier-free guidance](https://arxiv.org/abs/2207.12598v1) uses this difference to amplify the direction associated with the condition. I use the [MIT convention, Eq. 65](https://arxiv.org/html/2506.02070v3), with $w=1$ giving ordinary conditional generation.
+
+$$
+s_w=s_\varnothing+w(s_c-s_\varnothing).
+$$
+
+At a fixed time this is the gradient of $\log[p_t(y\mid c)^w p_t(y)^{1-w}]$. The full sampler visits many times, and those tilted densities need not themselves obey the original forward dynamics. The per-step direction is what this derivation determines.
+
+The conversion from score to velocity in Section 11 has the form $v=Ay+Bs$. Both branches share the $Ay$ term. Since their coefficients add to one, we can combine velocities directly. For a clean-data head the same argument works before converting its output.
+
+*[Explore the figure · Classifier-free guidance](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-guidance)*
+
+```python
+import torch
+
+@torch.no_grad()
+def guided_velocity(model, y, t, condition, null_condition, w):
+    # Each argument has a leading batch dimension.
+    both = model(torch.cat([y, y]), torch.cat([t, t]),
+                 torch.cat([null_condition, condition]))
+    unconditional, conditional = both.chunk(2, dim=0)
+    return unconditional + w * (conditional - unconditional)
+```
+
+Batching the two branches turns them into one call on twice as many examples. When reading a claim about one-step inference, I look for the size of that batch and whether guidance has already been incorporated into the learned function.
+
+## 13. What does one image token contain?
+
+There are two different ways to give a Transformer 256 tokens for a $256\times256$ image. The number of inputs it has to preserve per token differs by a factor of 48.
+
+| Input to the Transformer | Patch | Token count | Scalars per patch |
+| --- | --- | ---: | ---: |
+| $32\times32\times4$ latent | $2\times2$ | 256 | 16 |
+| $256\times256\times3$ pixels | $16\times16$ | 256 | 768 |
+
+For a grid $H\times W\times C$ with square patches of side $p$ dividing both dimensions, we reshape to $(HW/p^2)\times(p^2 C)$ and project each row to width $d$. Every scalar belongs to one patch, which gives the check $(HW/p^2)(p^2 C)=HWC$. Halving the patch side quadruples the sequence length. The matrix of attention scores then has sixteen times as many entries.
+
+### Inside a DiT block
+
+![Inside a diffusion Transformer](https://twist-shan.github.io/posts/2026/11/generative-modeling/figures/dit.svg)
+
+*Follow a latent patch on the left. On the right, compare how time and class information enter each candidate block. [Peebles & Xie · DiT, Fig. 3](https://arxiv.org/html/2212.09748v2#S1.F3) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
+Follow the right side of [Peebles and Xie, Figure 3](https://arxiv.org/html/2212.09748v2#S1.F3). In the adaLN-Zero variant, add the class and time embeddings, then predict six vectors of length $d$ from the result. There is a shift, a scale and a residual gate for each of two branches. With $M(H;\gamma,\beta)=(1+\gamma)\odot\operatorname{LN}(H)+\beta$, the block is
+
+$$
+\begin{aligned}
+H'&=H+g_1\odot\operatorname{Attention}(M(H;\gamma_1,\beta_1)),\\
+H''&=H'+g_2\odot\operatorname{MLP}(M(H';\gamma_2,\beta_2)).
+\end{aligned}
+$$
+
+Zero gates give $H''=H$ exactly at initialization. For a branch $g\odot B(H)$, its derivative with respect to $g$ still contains $B(H)$, while its derivative with respect to parameters inside $B$ carries a factor of $g$. A gate can learn to open before the branch itself starts to change, once a gradient reaches the block.
+
+A final projection returns a vector per patch. For a four-channel latent and $2\times2$ patches, a noise-only head needs 16 numbers. Predicting an additional variance parameter per coordinate raises that to 32, as in the original DiT setup. Unpatchifying the noise half restores the four-channel grid used by the sampler.
+
+The authors compared four DiT-XL/2 blocks. In [Figure 5 and §4.1](https://arxiv.org/html/2212.09748v2#S3.F5), the two adaptive-normalization variants each cost 118.6 Gflops per forward pass. Cross-attention cost 137.6. The zero-initialized version had the lower FID curve in this class-conditioned experiment. A class label fits in one conditioning vector. Our boat prompt benefits from being able to select among many word vectors.
+
+### JiT and the prediction target
+
+![Predicting patches of pixels](https://twist-shan.github.io/posts/2026/11/generative-modeling/figures/jit.png)
+
+*Each output patch contributes directly to the clean image. The diagram begins and ends in pixel space. [Li & He · JiT, Fig. 3](https://arxiv.org/html/2511.13720v2#S4.F3) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
+[Li and He](https://arxiv.org/html/2511.13720v2#S4.F3) use patches of raw pixels and predict the clean image. The output projection of a JiT/16 returns $16\times16\times3=768$ numbers per patch. Section 11 tells us how to convert this prediction to a velocity and train it against $X-Z$.
+
+One might expect an invertible change of prediction coordinates to make little difference. The following two rows from [JiT, Table 2](https://arxiv.org/html/2511.13720v2#S4.T2) keep **velocity loss** throughout. Both models have hidden width 768, use 256 tokens, and were trained for 200 epochs on ImageNet with classifier-free guidance at evaluation. Each cell is FID-50K, lower is better.
+
+| Model and image size | Predict image | Predict noise | Predict velocity |
+| --- | ---: | ---: | ---: |
+| JiT-B/16 at 256 × 256 | **8.62** | 372.38 | 96.53 |
+| JiT-B/4 at 64 × 64 | 3.55 | 3.63 | **3.46** |
+
+Read across the first row. The network that returned the image was trained on velocity error and did best by a large margin. Now read across the second. A patch contains 48 scalars and the three scores are close. Resolution and patch size both changed between rows.
+
+Here is one way to understand the first row. A clean-image head can spend its capacity describing the predictable part of a natural image. Computing $(f_\theta(y,t)-y)/(1-t)$ gives the sampler a direct path for the noisy input outside the network. A network returning velocity itself has to carry that information to its output. The paper tests this account with a low-dimensional synthetic example and a patch bottleneck ablation. The algebra tells us precisely where the bypass is. The experiments tell us how much it mattered in these models.
+
+### A clean estimate still has a time attached
+
+Return to the symmetric mixture. A perfect clean-image predictor at $t=0$ returns $\mathbb E[X\mid Z]=0$. The percentile map at the same input returns $T(Z)$. Both functions accept a noisy input and produce a clean-space output. One estimates a conditional mean under independent training pairs. The other follows a specific coupling to its endpoint. To produce a sample in one call we have to decide how to teach the second kind of behavior, or how to match the distribution without specifying a pairing.
+
+## Part V · One-step generation
+
+## 14. Can every point on a path predict the same endpoint?
+
+Pick up the trajectory that started at $z=1$. Halfway along the exact ODE path, it is at $1.26570$. The first of the two Euler steps in Section 9 only got us to $0.5$. Give a network either of the first two points below, together with its time. We want the same answer both times.
+
+$$
+\underbrace{1}_{t=0}
+\quad\longrightarrow\quad
+\underbrace{1.26570}_{t=1/2}
+\quad\longrightarrow\quad
+\underbrace{2.23762}_{t=1}.
+$$
+
+We can check all three numbers without taking a single Euler step. The rank argument in Section 10 tells us that the fraction of samples to the left of our point stays at $\Phi(1)$. Write $F_t$ for the CDF of $(1-t)Z+tX$. Then the point on the ODE trajectory is $y_t=F_t^{-1}(\Phi(1))$. In particular, $F_{1/2}$ is the CDF of a mixture with means $\pm1$ and common variance $5/16$.
+
+That observation even gives us the exact **consistency function** for this example. Compute the percentile of the current point, then read off that percentile in the final distribution.
+
+$$
+f(x,t)=F_1^{-1}(F_t(x)),\qquad
+f(y_t,t)=y_1,\qquad f(x,1)=x.
+$$
+
+### How does the last point supervise the first?
+
+The endpoint idea carries over to a high-dimensional probability flow ODE. Define $f(x,t)$ as its endpoint when started from $x$ at time $t$. Differentiating the constant $f(y_t,t)$ along a trajectory with velocity $v$ gives
+
+$$
+0=\frac{d}{dt}f(y_t,t)
+=\partial_t f(y_t,t)+J_xf(y_t,t)\,v(y_t,t).
+$$
+
+A network that always outputs zero passes this derivative test. The boundary condition $f(x,1)=x$ fixes the ambiguity. For example, $f_\theta(x,t)=x+(1-t)h_\theta(x,t)$ enforces it for every value of the weights. [Song et al., Figure 2 and Eq. (5)](https://arxiv.org/html/2303.01469v2) use a more general pair of skip and output coefficients.
+
+Now sample two neighboring times $t<t'$ on a grid. Ask the online network to match the answer of a target network one point closer to the data. Write $\operatorname{sg}$ for stop-gradient, which keeps its argument's value and blocks derivatives through it. A squared-error version of the loss is
+
+$$
+\mathcal L=
+\mathbb E\left\|
+ f_\theta(y_t,t)-
+ \operatorname{sg}\big[f_{\bar\theta}(\hat y_{t'},t')\big]
+\right\|^2 .
+$$
+
+The original algorithm updates $\bar\theta$ by an exponential moving average of $\theta$. To see how the target gets its meaning, imagine exact neighboring points and identical networks with zero error. The last pair must predict the endpoint by the boundary condition. The preceding pair must agree with it. Repeating this argument walks all the way back to the noise.
+
+### Two ways to obtain the neighboring point
+
+**Consistency distillation** takes one step with a pretrained teacher. With Euler, $\hat y_{t'}=y_t+(t'-t)v_{\rm teacher}(y_t,t)$. Training can start anywhere along the path by corrupting a real image to the desired noise level. Only the short step needs the teacher.
+
+**Consistency training** draws a clean image $X$ and a single Gaussian $Z$, then uses both twice. To follow the [original algorithms 2 and 3](https://arxiv.org/html/2303.01469v2), write $\sigma(t)$ for their decreasing noise level in our time convention. The paper uses additive noise and ends at a small positive $\sigma_{\min}$. The two inputs are $Y_t=X+\sigma(t)Z$ and $Y_{t'}=X+\sigma(t')Z$.
+
+Why share the noise? Given $Y_t=y$, the expected displacement is
+
+$$
+\begin{aligned}
+\mathbb E[Y_{t'}-Y_t\mid Y_t=y]
+&=(\sigma(t')-\sigma(t))\,\mathbb E[Z\mid Y_t=y]\\
+&=-(\sigma(t')-\sigma(t))\sigma(t)\nabla_y\log p_t(y).
+\end{aligned}
+$$
+
+The last line follows from the Gaussian score identity. This is precisely the Euler displacement of the probability flow ODE in the noise coordinate, $dy/d\sigma=-\sigma\nabla_y\log p_\sigma(y)$. An individual shared-noise pair can cross ODE trajectories. Why does the mean help if the second input passes through a nonlinear network? Write $\delta=Y_{t'}-Y_t$ and expand at fixed $t'$.
+
+$$
+f(y+\delta,t')=f(y,t')+J_xf(y,t')\delta+O(\|\delta\|^2).
+$$
+
+For a smooth network with bounded second derivatives, the expected prediction agrees through first order with the prediction at an Euler neighbor computed using the exact score. The remainder scales with the squared noise-level gap. This is one reason to refine the grid during training.
+
+At inference we can stop after a single call. A second call first adds fresh noise of standard deviation $\sqrt{\sigma^2-\sigma_{\min}^2}$ to bring the output back to noise level $\sigma$, then predicts the endpoint again. On CIFAR-10, [Song et al., Table 1 and Algorithm 1](https://arxiv.org/html/2303.01469v2) report FID falling from 3.55 to 2.93 for the distilled model and from 8.70 to 5.83 for the directly trained model when going from one to two evaluations. Both models learn an endpoint map. The extra evaluation gives each a second chance to refine a sample.
+
+## 15. What is the average velocity along a curve?
+
+At $z=1$, the starting velocity is $-1$. Yet our point finishes $1.23762$ units to the right. Both signs are correct. Follow the first eighth of the trajectory and the point moves left, from $1$ to $0.91307$. Over the full interval the later rightward motion wins.
+
+Move the end of the interval toward the start. Watch the slope of the chord approach the slope of the tangent. Then extend the interval again and see where the two arrows begin to disagree.
+
+*[Explore the figure · The tangent and the chord](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-chord)*
+
+### Differentiate the displacement
+
+Let $t$ be the current time and $r>t$ the requested arrival time. Keep our clock running from noise to data. [Geng et al., MeanFlow, Figure 3 and Eqs. (3)–(6)](https://arxiv.org/html/2505.13447v1) use the opposite clock. We will write the arguments in the order **state, current time, arrival time**.
+
+For the ODE trajectory through $y_t=x$, define the average velocity
+
+$$
+u(x,t,r)=\frac{y_r-y_t}{r-t}
+=\frac{1}{r-t}\int_t^r v(y_s,s)\,ds.
+$$
+
+One evaluation of this field gives $y_r=x+(r-t)u(x,t,r)$. In particular, the endpoint map from the last section is $f(x,t)=x+(1-t)u(x,t,1)$. A two-time model also lets us stop anywhere in between.
+
+Computing the integral to create each training target would take us right back to solving the ODE. Instead, hold $r$ fixed and move the **start** of the interval along the same trajectory. Its endpoint stays put. Apply the product rule on the left and differentiate the lower limit on the right.
+
+$$
+\begin{aligned}
+(r-t)u(y_t,t,r)&=\int_t^r v(y_s,s)\,ds,\\
+-u(y_t,t,r)+(r-t)\frac{d}{dt}u(y_t,t,r)&=-v(y_t,t),\\
+u&=v+(r-t)\big[J_xu\,v+\partial_tu\big].
+\end{aligned}
+$$
+
+The plus sign comes from moving the lower limit. The arrival point stays fixed, while the remaining displacement shrinks by the amount we have just traveled. For a quick check, let $y_s=s^2$. Then $v=2t$, $u=r+t$ and $du/dt=1$. The right side gives $2t+(r-t)=r+t$ as required. As $r$ approaches $t$, continuity of the velocity makes the average converge to $v(x,t)$.
+
+The identity also works backwards. If a bounded, differentiable $u$ satisfies the last line, the derivative of $(r-t)u$ along the path is $-v$. Integrate from $t$ to $r$. The product vanishes at the upper endpoint, leaving the original displacement integral.
+
+![Average velocity fields](https://twist-shan.github.io/posts/2026/11/generative-modeling/figures/mf.svg)
+
+*The left panel separates a tangent from a displacement. In the other panels, the paper fixes r and varies t. Its arrows point toward increasing noise, opposite to the generation clock used here. [Geng et al. · MeanFlow, Fig. 3](https://arxiv.org/html/2505.13447v1#S4.F3) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
+### What goes into the JVP?
+
+A Jacobian-vector product (JVP) answers a directional question. If we change $(x,t,r)$ by $h(v,1,0)$, how fast does the output change as $h$ goes to zero? The state moves at velocity $v$, the clock advances at unit speed, and the requested arrival time stays fixed. The answer is $J_xu_\theta v+\partial_tu_\theta$. We can compute it without storing the full image-by-image Jacobian.
+
+For training, sample $Y_t=(1-t)Z+tX$ and let $W=X-Z$. We know $\mathbb E[W\mid Y_t=x,t]=v(x,t)$. Draw the two times independently of the image and noise. At fixed inputs and parameters the target
+
+$$
+b_\theta(W)=W+(r-t)\big[J_xu_\theta\,W+\partial_tu_\theta\big]
+$$
+
+is affine in $W$. Consequently $\mathbb E[b_\theta(W)\mid Y_t=x,t,r]=b_\theta(v(x,t))$. This is why the same sampled velocity can stand in for $v$ in **both** places. With a detached target and squared error, the expected gradient at those inputs is $2[J_\theta u_\theta]^\top(u_\theta-b_\theta(v))$.
+
+Here is the core of [MeanFlow, Algorithm 1 and Eqs. (9)–(11)](https://arxiv.org/html/2505.13447v1), written with our clock and plain squared error. The network takes a batch of states and two vectors of times, one entry per sample.
+
+```python
+import torch
+
+def meanflow_loss(model, x, t, r):
+    # x has shape [B, ...]. Both times have shape [B], with t <= r.
+    def expand(s):
+        return s.reshape(-1, *([1] * (x.ndim - 1)))
+
+    z = torch.randn_like(x)
+    xt = (1 - expand(t)) * z + expand(t) * x
+    w = x - z
+    u, du = torch.func.jvp(
+        model, (xt, t, r),
+        (w, torch.ones_like(t), torch.zeros_like(r))
+    )
+    target = (w + expand(r - t) * du).detach()
+    return (u - target).square().flatten(1).sum(1).mean()
+```
+
+The JVP differentiates with respect to the inputs. The optimizer differentiates the prediction with respect to the weights. Detaching the target keeps the optimizer from differentiating through the JVP. At $r=t$ the correction disappears, so these examples train the instantaneous velocity. At sampling time, a single call returns the necessary average, and the sample is $z+u_\theta(z,0,1)$.
+
+When comparing the code with the paper, check the order of the two time inputs. The paper lists the state, arrival time and current time, with time running from data to noise. Its correct tangent is $(v,0,1)$ in its own coordinates. Our clock runs the other way and the current time comes first. We use $(W,1,0)$ with $W=X-Z$.
+
+How much does the explicit time derivative matter? In the authors' [ImageNet 256 × 256 ablation, Table 1(b)](https://arxiv.org/html/2505.13447v1), a B/4 model trained from scratch for 80 epochs reached one-evaluation FID-50K of 61.06 with the full derivative. Keeping only the spatial term gave 268.06. The missing derivative tells the network how the remaining interval changes even when the state barely moves.
+
+## 16. Must a student reproduce its teacher's sample?
+
+Suppose the teacher uses the increasing map $T(z)=F_X^{-1}(\Phi(z))$ and the student uses $T(-z)$. The student sends $1$ to $-2.23762$, an error of almost $4.48$ against the teacher's label. Yet $Z$ and $-Z$ have exactly the same law. Even with unlimited samples, a critic looking only at output images could never tell these two generators apart.
+
+The original [Distribution Matching Distillation (DMD) objective](https://arxiv.org/html/2405.14867v2) combined a comparison of distributions with a regression loss on noise-image pairs produced by a teacher sampler. DMD2 reviews both terms in Eqs. (1)–(3), then drops the paired loss. How can a diffusion teacher tell the student which way to change an image it has already drawn?
+
+### Deriving the difference of scores
+
+Fix the condition and an interior time $t$. Let $q_{\theta,t}$ be the density of the student's image after a fresh Gaussian perturbation, and $p_t$ the corresponding density for real images. Use a separate noise draw $\xi$ for the perturbation.
+
+$$
+Y=\alpha_tG_\theta(Z)+\sigma_t\xi,\qquad
+L_t=\mathbb E_{Z,\xi}\left[\log q_{\theta,t}(Y)-\log p_t(Y)\right].
+$$
+
+This is the reverse KL divergence $\mathrm{KL}(q_{\theta,t}\|p_t)$. The noise smooths both distributions, so we can compare their log densities even if the clean images concentrate on different sets. There are two paths from $\theta$ into the first logarithm. One changes the density at a fixed location. The other moves the location itself.
+
+Under differentiation through the integral, the first path averages to zero. Suppress the time index for a moment.
+
+$$
+\mathbb E_{Y\sim q_\theta}
+  [\partial_\theta\log q_\theta(Y)]
+=\int \partial_\theta q_\theta(y)\,dy
+=\partial_\theta 1=0.
+$$
+
+The second path contributes the spatial gradients of the log densities, precisely the scores $s_q$ and $s_p$. Since $J_\theta Y=\alpha_t J_\theta G_\theta(Z)$, we obtain
+
+$$
+\nabla_\theta L_t=
+\mathbb E\left[
+ \alpha_t J_\theta G_\theta(Z)^\top
+ \big(s_q(Y,t)-s_p(Y,t)\big)
+\right].
+$$
+
+Here the factor from differentiating the corruption is explicit. Averaging over time can absorb it into a time weight. For gradient descent, the image receives a direction proportional to $s_p-s_q$. If a denoiser predicts the clean image as $\mu(Y,t)$, its score estimate is $(\alpha_t\mu-Y)/\sigma_t^2$. Subtracting the two scores cancels the shared $-Y$ term. We can compute the direction by asking two denoisers to look at exactly the same noisy image.
+
+![Two sources of gradient](https://twist-shan.github.io/posts/2026/11/generative-modeling/figures/dmd.png)
+
+*Red traces the score difference back to the generator. The green path uses real images. The lock marks the frozen teacher. [Yin et al. · DMD2, Fig. 3](https://arxiv.org/html/2405.14867v2#S4.F3) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
+### Follow the gradient through one round
+
+The **teacher** is frozen. It supplies the real-data score estimate. The **fake denoiser** learns the score of the current student distribution. A discriminator head attached at its bottleneck supplies a second signal from real images. [Yin et al., Figure 3 and §§4.2–4.3](https://arxiv.org/html/2405.14867v2) alternate two updates.
+
+1. **Update the fake denoiser and discriminator.** Detach $G_\theta(Z)$, corrupt it, and train the denoiser to recover the generated image. Teach the discriminator to separate noisy real and generated images. The generator stays fixed during this update.
+2. **Update the generator.** Feed the score difference back through the generator as an externally supplied gradient. Add the generator loss $-\log D(Y,t)$ from the GAN. The discriminator weights stay fixed, while gradients through its input reach the generator.
+
+The fake denoiser has to follow a moving distribution. The authors give it five updates per generator update. Their [ImageNet 64 × 64 ablation, HTML Table 3](https://arxiv.org/html/2405.14867v2) makes the order of changes particularly informative.
+
+| One-step student | FID ↓ |
+| --- | ---: |
+| DMD with paired regression | 2.62 |
+| Remove paired regression | 3.48 |
+| Also increase the fake-score update frequency | 2.61 |
+| Also train with the GAN signal | 1.51 |
+
+The extra updates recovered almost the entire initial loss in quality. The real-image signal then improved FID further. At inference, all three training aids disappear. The one-step student only evaluates $G_\theta$.
+
+We can check the sign of the score difference with one Gaussian. Suppose $p_t=\mathcal N(2,1)$ and $q_{\theta,t}=\mathcal N(1,1)$. At any noisy image $y$, the difference $(2-y)-(1-y)=1$ sends the generator to the right. When the means coincide, the two scores cancel everywhere, including locations where each score by itself would pull the sample sharply toward the mean.
+
+## 17. When do the samples move?
+
+Save a few checkpoints of a generator and feed $z=1$ through each of them. Plot the outputs in order. It is easy to mistake this plot for a sampling trajectory. The horizontal axis tells us which experiment we ran.
+
+- **Sampling time $t$.** Keep the weights fixed. The output at one step becomes the input to the next.
+- **Training step $k$.** Keep the input fixed. Each point is a fresh evaluation $G_{\theta_k}(1)$ with a different set of weights.
+
+[Drifting, Figures 1–3](https://arxiv.org/html/2602.04770v2) develops the second picture. Each checkpoint already maps noise to an output in one call. During training we can look at the whole batch of outputs and construct an arrow for each one. What should these arrows do?
+
+![Adding attraction and repulsion](https://twist-shan.github.io/posts/2026/11/generative-modeling/figures/drift.png)
+
+*The two dashed arrows point toward the blue and orange neighborhoods. Subtracting the orange contribution gives the solid arrow. [Deng et al. · Drifting v2, Fig. 2](https://arxiv.org/html/2602.04770v2#S3.F2) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
+### One point, two neighborhoods
+
+Suppose several generated points have crowded around the right peak. A nearby real point pulls them closer. The other generated points push them apart. Select a generated point and compare the two weighted centers below. Decrease the temperature to concentrate the weights on nearer neighbors.
+
+*[Explore the figure · Which neighbors shape the drift?](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-drift)*
+
+Let $g$ be the selected point, $p$ the real distribution and $q$ the current generated distribution. For either distribution $\rho$, define the local center
+
+$$
+k_\tau(g,y)=\exp\left(-\frac{\|g-y\|_2}{\tau}\right),
+\qquad
+m_\rho(g)=
+\frac{\mathbb E_{Y\sim\rho}[k_\tau(g,Y)Y]}
+     {\mathbb E_{Y\sim\rho}[k_\tau(g,Y)]}.
+$$
+
+On a finite batch, divide each weight by the sum of weights. This is a softmax over negative distances. The drift in [Deng et al., Eqs. (8)–(12)](https://arxiv.org/html/2602.04770v2) is the difference of two mean shifts,
+
+$$
+V_{p,q}(g)
+=\underbrace{(m_p(g)-g)}_{\text{attraction}}
+-\underbrace{(m_q(g)-g)}_{\text{subtracted shift}}
+=m_p(g)-m_q(g).
+$$
+
+If the real center is at $2.1$ and the generated center at $1.7$, the field points right by $0.4$. The sign reverses if we swap the two distributions. In particular $V_{p,p}=-V_{p,p}$, hence $V_{p,p}=0$. The two neighborhoods balance at a match even where the individual shifts are large. This cancellation is a population statement. Independently drawn batches still fluctuate.
+
+A useful check is to turn the temperature up indefinitely. All weights then become equal and the field sees only the difference in global means. Our bimodal target and a generator stuck at zero have identical means. In that limit the generator gets no signal about either peak. Locality determines which discrepancies are visible.
+
+### Why detach an expression that contains the prediction?
+
+Take a batch of $B$ generated points $g_i$. Define the target to be the point after a small displacement, with $\eta$ controlling its magnitude. The basic [Drifting loss, Algorithm 1](https://arxiv.org/html/2602.04770v2) takes $\eta=1$.
+
+$$
+\tilde g_i=\operatorname{sg}[g_i+\eta V_i],
+\qquad
+L=\frac1B\sum_i\|g_i-\tilde g_i\|^2.
+$$
+
+The forward value is $\eta^2\sum_i\|V_i\|^2/B$. Differentiating the actual computation graph gives
+
+$$
+-\nabla_{g_i}L=\frac2B(\tilde g_i-g_i)=\frac{2\eta}{B}V_i.
+$$
+
+Without the stop-gradient, both copies of $g_i$ cancel before differentiation. We would differentiate the squared field magnitude through all its pairwise weights, and each point could affect every other point's loss. Detaching turns a computed direction into a regression target.
+
+In the image experiments, $g_i=\phi(G_\theta(z_i))$ is a feature vector. Gradients pass through the pretrained encoder $\phi$ back to the generator. The implementation also normalizes weights across queries and masks self-matches when reusing the generated batch. [Drifting, §3.4 and Appendix A.1](https://arxiv.org/html/2602.04770v2) give these details.
+
+How important is the balance between the two terms? In the [ImageNet 256 × 256 ablation in Drifting v2, Table 1](https://arxiv.org/html/2602.04770v2#S5.T1), the authors trained a B/2 model for 100 epochs in SD-VAE latent space. The balanced field gave FID 8.46 on 50,000 samples. Multiplying attraction alone by 1.5 raised it to 41.05. With attraction alone and no repulsion, FID reached 177.14. There is a simple reason to expect trouble. At $p=q$, the first modification still leaves half of a local mean shift pushing generated points around.
+
+## 18. Who gets the small cluster?
+
+Put six large clusters in the middle of the plane and two small ones far away. A point near the middle has many good local destinations. If every point makes its choice independently, who takes responsibility for the distant clusters?
+
+[Han et al., W-Flow v2, Figure 6(a)](https://arxiv.org/html/2605.11755v2) show this experiment. In the reported run the Drifting baseline concentrated on the dominant clusters. W-Flow also populated the two distant ones. Look at the mass assigned to the small clusters as we build its update.
+
+![Where the low-mass clusters went](https://twist-shan.github.io/posts/2026/11/generative-modeling/figures/wflow.png)
+
+*Look at the two isolated clusters in the upper and lower right of panel (a). Blue marks the target. Red marks the samples generated in the authors’ comparison. [Han et al. · W-Flow v2, Fig. 6](https://arxiv.org/html/2605.11755v2#S4.F6) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
+### From a loss on distributions to a velocity
+
+The clock here measures changes during training. Let $q_\tau$ be a moving distribution, $p$ the target and $\mathcal F(q)$ an energy that measures their discrepancy. What velocity decreases the energy most efficiently? We can answer this using the continuity equation from Section 9.
+
+Write $\psi_q=\delta\mathcal F/\delta q$ for the first variation. This means that for a small perturbation $\delta q$ with zero total mass, the first-order change in the energy is $\int \psi_q(x)\delta q(x)\,dx$. Move the particles at velocity $V$. For smooth densities and a vanishing boundary flux, integration by parts gives
+
+$$
+\begin{aligned}
+\frac{d}{d\tau}\mathcal F(q_\tau)
+&=\int \psi_q\,\partial_\tau q\,dx\\
+&=-\int\psi_q\nabla\cdot(qV)\,dx\\
+&=\int q\,\nabla\psi_q\cdot V\,dx .
+\end{aligned}
+$$
+
+Add the cost of motion $\frac12\int q\|V\|^2 dx$. Completing the square in the integrand gives $\frac12\|V+\nabla\psi_q\|^2-\frac12\|\nabla\psi_q\|^2$ under $q$. The minimizing velocity is therefore $V=-\nabla\psi_q$. Substitution gives both [the Wasserstein gradient flow in Han et al., Eqs. (4)–(5)](https://arxiv.org/html/2605.11755v2) and its energy decrease.
+
+$$
+\partial_\tau q=\nabla\cdot(q\nabla\psi_q),\qquad
+\frac{d\mathcal F}{d\tau}=-\int q\|\nabla\psi_q\|^2\,dx\le 0 .
+$$
+
+For example, if $\mathcal F(q)=\int q\log(q/p)\,dx$, differentiating the integrand gives $\psi_q=1+\log q-\log p$. The velocity is $s_p-s_q$. We saw this same difference in Section 16 at a fixed noise level. W-Flow chooses an energy whose update can be computed using two batches and a transport problem. The decrease above describes the ideal flow. The generator approximates a short move by regression, and Section 19 will show how its parameters affect that move.
+
+### Give each destination a budget
+
+Let $g_i$ denote generated features with masses $a_i$, and $y_j$ real features with masses $b_j$. Both lists of masses sum to one. A transport plan $\pi_{ij}$ specifies the amount of mass sent from $g_i$ to $y_j$. We want nearby matches, with two bookkeeping constraints,
+
+$$
+\pi_{ij}\ge 0,\qquad
+\sum_j\pi_{ij}=a_i,\qquad
+\sum_i\pi_{ij}=b_j.
+$$
+
+The last equality is the important one here. If a remote cluster accounts for 5% of the real batch, the columns belonging to it must receive 5% of the transported mass. A batch missing that cluster cannot impose the constraint.
+
+Use the quadratic cost $C_{ij}=\|g_i-y_j\|^2/2$. Entropic regularization lets a row distribute mass among several plausible matches. For regularization strength $\varepsilon>0$, solve
+
+$$
+\mathcal T_\varepsilon(q,p)=
+\min_{\pi}\sum_{i,j}
+\left[\pi_{ij}C_{ij}
++\varepsilon\pi_{ij}(\log\pi_{ij}-1)\right]
+$$
+
+subject to the marginals above. Add multipliers $\lambda_i$ and $\nu_j$ for the prescribed masses minus the actual row and column sums. Stationarity in each positive entry gives
+
+$$
+C_{ij}+\varepsilon\log\pi_{ij}-\lambda_i-\nu_j=0
+\quad\Longrightarrow\quad
+\pi_{ij}=u_i K_{ij}w_j,
+\qquad K_{ij}=e^{-C_{ij}/\varepsilon},
+$$
+
+where $u_i=e^{\lambda_i/\varepsilon}$ and $w_j=e^{\nu_j/\varepsilon}$. Substitute this factorization into the two constraints. We can enforce each in turn by updating the scaling vectors,
+
+$$
+u\leftarrow\frac{a}{Kw},\qquad
+w\leftarrow\frac{b}{K^\top u}.
+$$
+
+The divisions are elementwise. This is Sinkhorn iteration. In practice a faraway point can have $e^{-C_{ij}/\varepsilon}$ too small to represent. Store log scalings instead. For example, the row update becomes $\log u_i=\log a_i-\operatorname{logsumexp}_j(-C_{ij}/\varepsilon+\log w_j)$. The column update follows by swapping rows and columns. Rescaling columns can disturb the row sums, so we alternate until both are accurate. [W-Flow, Figure 9 and Algorithm 2](https://arxiv.org/html/2605.11755v2) compare this procedure with the pair of softmax normalizations used by Drifting.
+
+### One round by hand
+
+Take $g=(-1,1)$, $y=(-2,2)$, uniform masses, and $\varepsilon=2/\log 3$. The cost matrix has diagonal entries $1/2$ and off-diagonal entries $9/2$. The kernel's diagonal-to-off-diagonal ratio is $\exp(4/\varepsilon)=9$. We can drop a common scale since the row scaling absorbs it.
+
+$$
+K=\begin{pmatrix}9&1\\1&9\end{pmatrix},\quad
+w=\begin{pmatrix}1\\1\end{pmatrix},\quad
+u=\begin{pmatrix}1/20\\1/20\end{pmatrix}.
+$$
+
+Now $K^\top u=(1/2,1/2)^\top$, so the column update leaves both entries of $w$ at one. Symmetry makes a single round sufficient. The resulting plan is
+
+$$
+P=\begin{pmatrix}0.45&0.05\\0.05&0.45\end{pmatrix}.
+$$
+
+Each column has exactly the mass it was promised. The first row carries half the total mass. Conditional on starting at $g_1$, the probabilities are $0.9$ and $0.1$. Its destination has mean $0.9(-2)+0.1(2)=-1.6$.
+
+### Why compute a second plan?
+
+A soft match can point inward even when both clouds already agree. Repeat the calculation with a detached generated reference batch $h$ whose values happen to be $(-1,1)$. The cost gap is now $2$, so the kernel ratio is $3$. We get
+
+$$
+Q=\begin{pmatrix}0.375&0.125\\0.125&0.375\end{pmatrix},
+\qquad
+\frac{\sum_j Q_{1j}h_j}{1/2}=-0.5.
+$$
+
+Matching the first point to its own distribution would move it from $-1$ toward $-0.5$. Subtracting this self-interaction corrects the tendency to shrink. At the distribution level the corrected energy is the **Sinkhorn divergence**,
+
+$$
+S_\varepsilon(q,p)
+=\mathcal T_\varepsilon(q,p)
+-\tfrac12\mathcal T_\varepsilon(q,q)
+-\tfrac12\mathcal T_\varepsilon(p,p).
+$$
+
+To see where the velocity comes from, perturb $g_i$ while keeping the masses fixed. The optimal cost changes directly through $C$ and indirectly through the optimal plan. The latter contribution is zero. Indeed, stationarity makes it $\sum_{ij}(\lambda_i+\nu_j)\,d\pi_{ij}$, and every row and column of $d\pi$ sums to zero. The direct derivative is
+
+$$
+\sum_j P_{ij}(g_i-y_j)=a_i(g_i-m_i^+),
+\qquad m_i^+=\frac1{a_i}\sum_j P_{ij}y_j.
+$$
+
+In $\mathcal T_\varepsilon(q,q)$ both arguments move. By symmetry the two contributions are equal, canceling the factor $1/2$. Write $m_i^-$ for the corresponding self-match center. The real self-cost stays constant. Subtracting leaves $\nabla_{g_i} S_\varepsilon=a_i(m_i^--m_i^+)$.
+
+Why divide the negative gradient by $a_i$? Moving mass $a_i$ at velocity $V_i$ costs $a_i\|V_i\|^2$ in the squared transport metric. Minimizing the linearized change plus half that cost gives $\nabla_{g_i}S_\varepsilon+a_iV_i=0$. Hence the Wasserstein gradient flow prescribes
+
+$$
+V_i=m_i^+-m_i^-,\qquad V_1=-1.6-(-0.5)=-1.1.
+$$
+
+[Han et al., W-Flow, Figure 3 and Eqs. (12)–(14)](https://arxiv.org/html/2605.11755v2) estimate $m_i^-$ with an independent generated batch. This avoids giving every point a guaranteed zero-cost match to itself. The network regresses toward $\operatorname{sg}[g_i+\eta V_i]$, just as in the previous section. Both transport plans are training computations.
+
+Inspect the first row of each matrix below. Change the regularization to see the weights spread out. Keep the same two plans when switching objectives. The next section explains why the gradient arrows line up.
+
+*[Explore the figure · Two transport plans, one direction](https://twist-shan.github.io/posts/2026/11/generative-modeling/#lab-transport)*
+
+## 19. What does reconstruction buy us?
+
+We started with an unsuccessful recipe. Draw an independent image and noise vector, feed the noise to a network, and regress to the image. Squared error rewards a generator that outputs the mean. Now change the input just a little. Give the generator
+
+$$
+U=0.8Z+0.2X
+$$
+
+and ask it to recover $X$. This is precisely $Y_{0.2}$ on our linear interpolation path. [Park et al., Priming, §2.1 and §3.1](https://arxiv.org/html/2610.20331v2) use this fixed corruption level during reconstruction pretraining on ImageNet. The same network then receives pure noise for distributional post-training.
+
+![Switching the objective](https://twist-shan.github.io/posts/2026/11/generative-modeling/figures/priming.png)
+
+*The blue curve measures generation from pure noise, even during reconstruction training. The dashed vertical line marks the switch to the distributional objective. The vertical scale is logarithmic. [Park et al. · Priming, Fig. 1, right panel](https://arxiv.org/html/2610.20331v2#S0.F1) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
+### How much can one fifth of an image tell us?
+
+Use the component labels from Section 9. Let $C\in\{-1,1\}$ select the component with equal probability and write $X=2C+0.5E$ for independent standard Gaussian $E$. Then
+
+$$
+U=0.4C+0.1E+0.8Z,\qquad
+U\mid C=c\sim\mathcal N(0.4c,0.65).
+$$
+
+With equal priors, the log odds for the right component are
+
+$$
+\log\frac{P(C=1\mid U=u)}{P(C=-1\mid U=u)}
+=\frac{(u+0.4)^2-(u-0.4)^2}{2(0.65)}
+=\frac{0.8u}{0.65}.
+$$
+
+Thus $\mathbb E[C\mid U=u]=\tanh(0.4u/0.65)$. Within a component, $X$ and $U$ have covariance $0.5\times0.1=0.05$. Gaussian conditioning and then averaging over the components give
+
+$$
+\begin{aligned}
+\mathbb E[X\mid U=u,C=c]
+&=2c+\frac{0.05}{0.65}(u-0.4c),\\
+\mathbb E[X\mid U=u]
+&=\frac{u}{13}+
+  \left(2-\frac{0.4}{13}\right)
+  \tanh\left(\frac{0.4u}{0.65}\right).
+\end{aligned}
+$$
+
+At input value $1$, the pure-noise regression target averaged to zero. The new regression function gives about $1.16$. The same scalar now carries evidence about which peak produced it. It still falls short of the quantile endpoint $2.23762$. Reconstruction has provided a useful dependence on the input. The next stage can change the entire distribution of outputs.
+
+The authors tested this change directly. For [Priming-B, §4.1, noise-level ablation](https://arxiv.org/html/2610.20331v2), they pretrained for 80 epochs on ImageNet and ran 12,500 optimal transport (OT) updates. In their notation $s=1-t$ is the noise coefficient.
+
+| Pretraining input | $s$ | Final EMA FID ↓ |
+| --- | ---: | ---: |
+| $Z$ | 1.0 | 65.08 |
+| $0.9Z+0.1X$ | 0.9 | 1.97 |
+| $0.8Z+0.2X$ | 0.8 | 1.65 |
+| $0.7Z+0.3X$ | 0.7 | 1.76 |
+| $0.5Z+0.5X$ | 0.5 | 2.46 |
+
+The largest change came when the image coefficient went from zero to 0.1. The authors also added perceptual reconstruction losses to the pixel loss. In a separate [160-epoch comparison, Table 4](https://arxiv.org/html/2610.20331v2), both variants received 25,000 OT updates. Removing the perceptual terms raised FID from 1.38 to 2.07.
+
+### Two losses, one direction
+
+Priming's second stage compares generated and real features from frozen encoders. Here is a useful calculation when reading [Priming, Appendix B.2, Eq. (8)](https://arxiv.org/html/2610.20331v2) alongside [W-Flow, Eq. (14)](https://arxiv.org/html/2605.11755v2). Give both methods the same features, the same independent reference batch, and the same pair of detached transport plans $P,Q$ with row mass $1/B$. Use half the squared distance for the cost. Priming's OT surrogate for one feature space and one regularization strength is
+
+$$
+L_{\rm P}=\frac12\sum_{ij}P_{ij}\|g_i-y_j\|^2
+-\frac12\sum_{i\ell}Q_{i\ell}\|g_i-h_\ell\|^2.
+$$
+
+Why do the two squared distances carry equal weights? Both factors of $1/2$ come from the definition of the quadratic cost. In the full Sinkhorn divergence an **additional** factor of $1/2$ accounts for the two arguments of the generated self-cost contributing to its derivative. Here $h$ is detached, so only one argument contributes. Omitting the extra half restores the gradient weight. The real self-cost has zero generator gradient and drops out. [Priming, Appendix B.1, Eqs. (4)–(7)](https://arxiv.org/html/2610.20331v2) gives the gradient argument for symmetric costs and exact optimal plans.
+
+Only the active generated points $g_i$ receive gradients. Differentiate each term separately,
+
+$$
+\begin{aligned}
+\nabla_{g_i}L_{\rm P}
+&=\left(\frac{g_i}{B}-\sum_j P_{ij}y_j\right)
+-\left(\frac{g_i}{B}-\sum_\ell Q_{i\ell}h_\ell\right)\\
+&=\frac{m_i^--m_i^+}{B}=-\frac{V_i}{B}.
+\end{aligned}
+$$
+
+The two copies of $g_i/B$ cancel because the row masses agree. W-Flow's displaced-target regression gave $-\nabla_{g_i}L_{\rm W}=2\eta V_i/B$. For our first point, $B=2$, $V_1=-1.1$ and $\eta=0.25$. The negative gradients are $-0.55$ for Priming and $-0.275$ for W-Flow. The arrows point the same way. Their lengths differ by a factor of two.
+
+### How much of that direction reaches the image?
+
+Stack the generated features into $g_\theta$ and let $J=\partial g_\theta/\partial\theta$. A gradient step of size $\gamma$ changes the parameters by $-\gamma J^\top\nabla_gL$. Taylor-expand the features at the new weights,
+
+$$
+\Delta g\approx J\Delta\theta
+=-\gamma JJ^\top\nabla_gL.
+$$
+
+This is where the starting weights matter. A large desired movement can produce very little actual movement if $J^\top$ nearly annihilates that direction. Shared parameters can also move several samples together. The two losses above agree in feature direction under matched inputs. The generator determines how much of that direction it can realize.
+
+[Park et al., Priming, Figure 4 and §2.2](https://arxiv.org/html/2610.20331v2) probe this idea before distributional post-training. The authors collect OT gradients, extract their leading directions, and measure how strongly the generator Jacobian responds to those directions relative to its overall scale. Across four initializations, stronger response was associated with lower subsequent online FID. This gives us a concrete way to examine a reconstruction checkpoint even while its samples from pure noise still look poor. We can ask how readily its weights will move those samples when the distributional loss first arrives.
+
+## What did we buy with all those steps?
+
+At the start we wanted two peaks. We knew the distribution but had no particular reason to assign the noise value 1 to the image of one peak over the other. Choosing a path supplied a remarkable amount of supervision. For every new image, we could make a fresh regression problem at any noise level and write down the target ourselves. The price appeared at sampling time. After the first move, we had to look again.
+
+Here is how I would read the training and inference diagrams side by side. For a check on cost, first circle the networks that must run for a new sample. Then count how often each runs.
+
+| Model | Signal available while learning | Work for a new sample |
+| --- | --- | --- |
+| Autoregressive | Observed prefix and next value | Sample successive conditional distributions |
+| VAE | Reconstruction through a sampled latent and a prior penalty | Draw a latent, then decode |
+| Normalizing flow | Base density and Jacobian determinants | Apply the generative transform, possibly many layers |
+| GAN | A discriminator's gradient | Run the generator |
+| Diffusion or flow matching | Denoising targets or local velocities | Repeatedly evaluate a field and advance the state |
+| Consistency model | Agreement at neighbors and an endpoint boundary | Predict an endpoint, optionally refine it |
+| MeanFlow | A local velocity and a directional derivative | Predict the displacement over the chosen interval |
+| DMD2 | Teacher and student scores plus a discriminator | Run the distilled student for the selected steps |
+| Drifting or W-Flow | A displacement computed from batches of features | Run the generator |
+| Priming | Reconstruction first, then distributional feedback | Run the post-trained generator |
+
+A network evaluation can contain a large Transformer, and one sampling step can ask for several evaluations. The two branches in Section 12 and the final decoder in a latent model belong in the accounting. For deployment I would time the whole path from conditioning input to decoded output with the intended resolution and batch size.
+
+One more look at $z=1$. The best clean reconstruction under independent pairing is $0$. The initial velocity is $-1$. The average velocity over the full trip is about $+1.238$. The endpoint is about $2.238$. All four answers are correct for the questions that produced them. **Which of those four quantities does the last layer of the model return?** That is the first thing I would look for in a new implementation.
+
+## An annotated reading path
+
+**To implement the basics.** Start with the [PixelRNN factorization](https://arxiv.org/abs/1601.06759v3), the [VAE estimator](https://arxiv.org/abs/1312.6114v11), [Real NVP coupling layers](https://arxiv.org/abs/1605.08803v3) and the [GAN discriminator](https://arxiv.org/abs/1406.2661v1). For each, sketch one sampling pass and write down which part of the model sees the training example. The [companion Python](https://twist-shan.github.io/posts/2026/11/generative-modeling/generative_modeling.py) checks the small examples in these notes.
+
+**To derive a sampler.** Work through [DDPM, Algorithms 1–2](https://arxiv.org/abs/2006.11239v2) next to [DDIM, Eq. 12](https://arxiv.org/abs/2010.02502v4). For the continuous limit, read [Song et al., §§3–4](https://arxiv.org/abs/2011.13456v2) alongside [Holderrieth and Erives, §§2–4](https://arxiv.org/abs/2506.02070v3). Then compare the conditional regression proof in [Flow Matching](https://arxiv.org/abs/2210.02747v2) with the coupling argument in [Rectified Flow](https://arxiv.org/abs/2209.03003v1).
+
+**To read an image model.** Put Figure 3 of [Latent Diffusion](https://arxiv.org/abs/2112.10752v2), [DiT](https://arxiv.org/abs/2212.09748v2) and [JiT](https://arxiv.org/abs/2511.13720v2) side by side. Mark the input coordinates, the conditioning path and the last projection. Recover the sampler's velocity from the output by hand.
+
+**To study one-step generation.** Trace one particle through [Consistency Models](https://arxiv.org/abs/2303.01469v2) and [MeanFlow](https://arxiv.org/abs/2505.13447v1). Switch to a whole batch for [DMD2](https://arxiv.org/abs/2405.14867v2), [Drifting](https://arxiv.org/abs/2602.04770v2), [W-Flow v2](https://arxiv.org/abs/2605.11755v2) and [Priming](https://arxiv.org/abs/2610.20331v2). Compare the two transport matrices in Section 18 with the two terms of the loss in Section 19. Follow the gradient back to the model weights.
