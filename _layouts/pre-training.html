@@ -1,0 +1,1470 @@
+{% raw %}
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="/favicon.ico?v=ls-serif-1" rel="icon" sizes="16x16 32x32 48x48 64x64">
+<link href="/images/favicon.svg?v=ls-serif-1" rel="icon" sizes="any" type="image/svg+xml">
+<link href="/images/apple-touch-icon-180x180.png?v=ls-serif-1" rel="apple-touch-icon" sizes="180x180">
+<link rel="canonical" href="https://twist-shan.github.io/posts/2026/11/pre-training/">
+<title>LLM Pre-training: From Data Curation to Mid-Training and Beyond — Liang (Twist) Shan</title>
+<meta name="description" content="How teams curate training data, use scaling laws to choose model size and token budgets, and test what changes during mid-training.">
+<meta name="author" content="Liang (Twist) Shan">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#faf9f5">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://twist-shan.github.io/posts/2026/11/pre-training/">
+<meta property="og:title" content="LLM Pre-training: From Data Curation to Mid-Training and Beyond">
+<meta property="og:description" content="How teams curate training data, use scaling laws to choose model size and token budgets, and test what changes during mid-training.">
+<meta property="article:published_time" content="2026-11-22T12:00:00+08:00">
+<meta property="article:modified_time" content="2026-12-12T12:00:00+08:00">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BlogPosting", "headline": "LLM Pre-training: From Data Curation to Mid-Training and Beyond", "description": "How teams curate training data, use scaling laws to choose model size and token budgets, and test what changes during mid-training.", "articleSection": "Notes", "mainEntityOfPage": "https://twist-shan.github.io/posts/2026/11/pre-training/", "url": "https://twist-shan.github.io/posts/2026/11/pre-training/", "datePublished": "2026-11-22", "dateModified": "2026-12-12", "author": {"@type": "Person", "name": "Liang (Twist) Shan", "url": "https://twist-shan.github.io/"}}</script>
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('quiet-theme')||localStorage.getItem('liang-theme')||'light'}catch(e){}</script>
+<link href="/assets/css/studio.css" rel="stylesheet">
+<link href="./pre-training.css" rel="stylesheet">
+<link href="/assets/css/article.css" rel="stylesheet">
+</head>
+<body data-article="pre-training" id="top">
+<a class="skip-link" href="#main">Skip to the article</a>
+<div class="preview-article-nav"><a href="/blog/">← All posts</a>
+<button type="button" class="article-theme-toggle" id="theme" aria-label="Switch theme">☼</button></div>
+<nav class="preview-toc" aria-label="Article contents"><strong>ON THIS PAGE</strong>
+<button class="toc-toggle" type="button" aria-controls="contents" aria-expanded="false">ON THIS PAGE<span></span></button>
+<div id="contents" class="items"><a href="#four-ideas-to-remember">Four ideas to remember</a><a href="#1-what-does-a-training-recipe-count">1. What does a training recipe count?</a><a href="#2-what-survives-extraction">2. What survives extraction?</a><a href="#3-what-does-a-quality-score-learn">3. What does a quality score learn?</a><a href="#4-which-copies-should-we-remove">4. Which copies should we remove?</a><a href="#5-how-many-times-will-the-model-see-a-source">5. How many times will the model see a source?</a><a href="#6-how-do-teams-choose-the-weights">6. How do teams choose the weights?</a><a href="#7-when-is-rewriting-better-than-rereading">7. When is rewriting better than rereading?</a><a href="#8-what-reaches-the-loss-after-packing">8. What reaches the loss after packing?</a><a href="#9-how-do-scaling-laws-guide-a-training-run">9. How do scaling laws guide a training run?</a><a href="#10-why-did-training-loss-jump">10. Why did training loss jump?</a><a href="#11-when-does-pre-training-become-mid-training">11. When does pre-training become mid-training?</a><a href="#12-how-would-we-test-a-new-mid-training-mixture">12. How would we test a new mid-training mixture?</a><a href="#13-reading-marin-s-runs-from-the-checkpoints">13. Reading Marin&#x27;s runs from the checkpoints</a><a href="#14-what-changes-when-the-context-gets-longer">14. What changes when the context gets longer?</a><a href="#15-how-do-we-update-a-model-when-new-data-arrives">15. How do we update a model when new data arrives?</a><a href="#16-where-should-the-next-unit-of-compute-go">16. Where should the next unit of compute go?</a><a href="#an-annotated-reading-path">An annotated reading path</a></div></nav>
+<main id="main"><header class="unified-hero">
+<p class="hero-eyebrow"><span aria-hidden="true"></span>Language-model training · implementation notes</p>
+<h1 id="article-title"><em>LLM Pre-training</em>: From Data Curation to Mid-Training and Beyond</h1><div class="preview-reading"><time datetime="2026-11-22">2026-11-22</time> · Updated <time datetime="2026-12-12">2026-12-12</time> · <span style="display:inline-block">Estimated reading time: 53 min</span></div>
+<p>NVIDIA nearly doubled the sampling weight of math in the last phase of Nemotron 3 Nano’s main training run. By then, the model had already seen <strong>89%</strong> of the tokens labeled <code>math</code>. How can both be true?</p><div class="hero-actions"><a href="#mixture-lab">Explore data mixtures ↓</a>
+<a href="#packing-lab">Inspect a batch ↓</a>
+<a href="#scaling-lab">Scaling laws ↓</a>
+<a href="#marin-branches">Follow Marin 32B ↓</a><a download="pretraining_recipe.py" href="./pretraining_recipe.py">Companion Python ↓</a></div>
+</header>
+    <figure class="unified-media" id="nano-flow" aria-labelledby="flow-title">
+      <div class="pt-head"><strong id="flow-title">How the mixture changed</strong>
+        <span>Nemotron 3 Nano · 25T tokens</span></div>
+      <div class="pt-phases"><span>Phase 1 · 23.5T</span><span>Phase 2 · 1.5T</span></div>
+      <div class="pt-flow">
+        <div class="pt-select" role="group" aria-label="Select a source to compare token counts"><button type="button" data-stream="0" style="--series:var(--pt-s0)" aria-pressed="false"
+          aria-label="Web crawl, 54.0 percent to 35.9 percent" data-summary="&lt;b&gt;Web crawl&lt;/b&gt; · 12,690B early + 538.5B late. The final phase supplied &lt;b&gt;4.1%&lt;/b&gt; of this group’s tokens.">
+          <span>Web crawl</span><strong>54.0%</strong></button><button type="button" data-stream="1" style="--series:var(--pt-s1)" aria-pressed="false"
+          aria-label="Code, 18.6 percent to 20.7 percent" data-summary="&lt;b&gt;Code&lt;/b&gt; · 4,371B early + 310.5B late. The final phase supplied &lt;b&gt;6.6%&lt;/b&gt; of this group’s tokens.">
+          <span>Code</span><strong>18.6%</strong></button><button type="button" data-stream="2" style="--series:var(--pt-s2)" aria-pressed="true"
+          aria-label="Math, 6.4 percent to 12.5 percent" data-summary="&lt;b&gt;Math&lt;/b&gt; · 1,504B early + 187.5B late. The final phase supplied &lt;b&gt;11.1%&lt;/b&gt; of this group’s tokens.">
+          <span>Math</span><strong>6.4%</strong></button><button type="button" data-stream="3" style="--series:var(--pt-s3)" aria-pressed="false"
+          aria-label="STEM-SFT, 11.1 percent to 22.3 percent" data-summary="&lt;b&gt;STEM-SFT&lt;/b&gt; · 2,608.5B early + 334.5B late. The final phase supplied &lt;b&gt;11.4%&lt;/b&gt; of this group’s tokens.">
+          <span>STEM-SFT</span><strong>11.1%</strong></button><button type="button" data-stream="4" style="--series:var(--pt-s4)" aria-pressed="false"
+          aria-label="Multilingual, 5.0 percent to 5.0 percent" data-summary="&lt;b&gt;Multilingual&lt;/b&gt; · 1,175B early + 75B late. The final phase supplied &lt;b&gt;6.0%&lt;/b&gt; of this group’s tokens.">
+          <span>Multilingual</span><strong>5.0%</strong></button><button type="button" data-stream="5" style="--series:var(--pt-s5)" aria-pressed="false"
+          aria-label="Other, 4.9 percent to 3.7 percent" data-summary="&lt;b&gt;Other&lt;/b&gt; · 1,151.5B early + 55.5B late. The final phase supplied &lt;b&gt;4.6%&lt;/b&gt; of this group’s tokens.">
+          <span>Other</span><strong>4.9%</strong></button></div>
+        <svg viewBox="0 0 600 240" preserveAspectRatio="none" aria-hidden="true">
+        <g data-stream="0" style="--series:var(--pt-s0)">
+          <path class="pt-lead" d="M0 20 C32 20 34 52.65 68 52.65
+                 M532 34.96753246753247 C566 34.96753246753247 568 20 600 20"/>
+          <path class="pt-band" d="M68 0 C296 0 304 0 532 0 V69.93506493506494
+                 C304 69.93506493506494 296 105.3 68 105.3 Z"/>
+          <rect x="66" y="0" width="8" height="105.3" rx="1.5"/>
+          <rect x="526" y="0" width="8" height="69.93506493506494" rx="1.5"/>
+        </g>
+        <g data-stream="1" style="--series:var(--pt-s1)">
+          <path class="pt-lead" d="M0 60 C32 60 34 132.435 68 132.435
+                 M532 99.0974025974026 C566 99.0974025974026 568 60 600 60"/>
+          <path class="pt-band" d="M68 114.3 C296 114.3 304 78.93506493506494 532 78.93506493506494 V119.25974025974027
+                 C304 119.25974025974027 296 150.57 68 150.57 Z"/>
+          <rect x="66" y="114.3" width="8" height="36.27" rx="1.5"/>
+          <rect x="526" y="78.93506493506494" width="8" height="40.324675324675326" rx="1.5"/>
+        </g>
+        <g data-stream="2" style="--series:var(--pt-s2)">
+          <path class="pt-lead" d="M0 100 C32 100 34 165.81 68 165.81
+                 M532 140.43506493506496 C566 140.43506493506496 568 100 600 100"/>
+          <path class="pt-band" d="M68 159.57 C296 159.57 304 128.25974025974028 532 128.25974025974028 V152.61038961038963
+                 C304 152.61038961038963 296 172.04999999999998 68 172.04999999999998 Z"/>
+          <rect x="66" y="159.57" width="8" height="12.48" rx="1.5"/>
+          <rect x="526" y="128.25974025974028" width="8" height="24.350649350649352" rx="1.5"/>
+        </g>
+        <g data-stream="3" style="--series:var(--pt-s3)">
+          <path class="pt-lead" d="M0 140 C32 140 34 191.8725 68 191.8725
+                 M532 183.33116883116884 C566 183.33116883116884 568 140 600 140"/>
+          <path class="pt-band" d="M68 181.04999999999998 C296 181.04999999999998 304 161.61038961038963 532 161.61038961038963 V205.05194805194807
+                 C304 205.05194805194807 296 202.695 68 202.695 Z"/>
+          <rect x="66" y="181.04999999999998" width="8" height="21.645" rx="1.5"/>
+          <rect x="526" y="161.61038961038963" width="8" height="43.44155844155844" rx="1.5"/>
+        </g>
+        <g data-stream="4" style="--series:var(--pt-s4)">
+          <path class="pt-lead" d="M0 180 C32 180 34 216.57 68 216.57
+                 M532 218.92207792207796 C566 218.92207792207796 568 180 600 180"/>
+          <path class="pt-band" d="M68 211.695 C296 211.695 304 214.05194805194807 532 214.05194805194807 V223.79220779220782
+                 C304 223.79220779220782 296 221.445 68 221.445 Z"/>
+          <rect x="66" y="211.695" width="8" height="9.75" rx="1.5"/>
+          <rect x="526" y="214.05194805194807" width="8" height="9.740259740259742" rx="1.5"/>
+        </g>
+        <g data-stream="5" style="--series:var(--pt-s5)">
+          <path class="pt-lead" d="M0 220 C32 220 34 235.2225 68 235.2225
+                 M532 236.3961038961039 C566 236.3961038961039 568 220 600 220"/>
+          <path class="pt-band" d="M68 230.445 C296 230.445 304 232.79220779220782 532 232.79220779220782 V240.00000000000003
+                 C304 240.00000000000003 296 240.0 68 240.0 Z"/>
+          <rect x="66" y="230.445" width="8" height="9.555" rx="1.5"/>
+          <rect x="526" y="232.79220779220782" width="8" height="7.207792207792208" rx="1.5"/>
+        </g></svg>
+        <div class="pt-out" aria-hidden="true"><span data-stream="0" style="--series:var(--pt-s0)">35.9%</span><span data-stream="1" style="--series:var(--pt-s1)">20.7%</span><span data-stream="2" style="--series:var(--pt-s2)">12.5%</span><span data-stream="3" style="--series:var(--pt-s3)">22.3%</span><span data-stream="4" style="--series:var(--pt-s4)">5.0%</span><span data-stream="5" style="--series:var(--pt-s5)">3.7%</span></div>
+      </div>
+      <div class="pt-result" role="status" aria-live="polite"><b>Math</b> · 1,504B early + 187.5B late. The final phase supplied <b>11.1%</b> of this group’s tokens.</div>
+      <figcaption>Choose a group to compare its token counts. Band thickness shows the share within each phase.
+        <a href="#nano-ledger">All 15 sources ↓</a> · <a href="https://arxiv.org/pdf/2512.20848#page=9">NVIDIA, Fig. 3</a></figcaption>
+    </figure><article class="article-prose">
+
+
+<blockquote class="article-lede">
+<p><a class="step-link" href="#1-what-does-a-training-recipe-count">Sections 1–7</a> follow the data from raw pages to the sampler. <a class="step-link" href="#8-what-reaches-the-loss-after-packing">Sections 8–10</a> trace a batch through an update, use scaling laws to plan a run, and diagnose changes in loss. <a class="step-link" href="#11-when-does-pre-training-become-mid-training">Sections 11–16</a> look at what teams change after the first few trillion tokens, with Marin’s training logs as a running example.</p>
+</blockquote>
+<section class="article-section" aria-labelledby="four-ideas-to-remember"><p class="section-label" aria-hidden="true">00</p><h2 id="four-ideas-to-remember">Four ideas to remember</h2>
+<ol>
+<li><strong>Follow the denominator.</strong> Code can account for half the documents in a batch and only a tenth of the prediction targets.</li>
+<li><strong>Deduplicate before choosing what to repeat.</strong> Ten web mirrors of a page and ten scheduled passes over it have different origins. The training loop sees ten copies either way.</li>
+<li><strong>Mark two dates on the training curve.</strong> When did the learning rate start to fall? When did the data mixture change?</li>
+<li><strong>Compare checkpoints twice.</strong> Measure the effect of a new mixture on the base model, then check how much of it survives the same post-training recipe.</li>
+</ol>
+</section><section class="article-section" aria-labelledby="1-what-does-a-training-recipe-count"><p class="section-label" aria-hidden="true">01</p><h2 id="1-what-does-a-training-recipe-count">1. What does a training recipe count?</h2>
+<p><a href="https://arxiv.org/pdf/2512.20848#page=8">NVIDIA’s training schedule</a> gives us two milestones. Learning-rate decay began roughly 20 trillion tokens into a 25T-token run. The training mixture changed at 23.5T, leaving a 3.5T-token interval in which the learning rate fell while the mixture stayed fixed.</p>
+<figure aria-label="Schedule for Nemotron 3 Nano main training" class="pt-timeline">
+<div class="key"><strong>Learning rate decay</strong><span>Final 5T tokens</span></div>
+<div aria-hidden="true" class="range"><i style="width:20%"></i></div>
+<div class="key"><strong>Second data mixture</strong><span>Final 1.5T tokens</span></div>
+<div aria-hidden="true" class="range"><i style="width:6%"></i></div>
+<div class="ends"><span>0</span><span>25T tokens</span></div>
+<figcaption>Each bar covers the same main run. Shading begins when the indicated change takes effect.
+    The first mixture stays in use for roughly 3.5T tokens after decay begins.
+    Based on <a href="https://arxiv.org/pdf/2512.20848#page=8">NVIDIA, Sections 2.3–2.4</a>.</figcaption>
+</figure>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Main run</th>
+<th scope="col" style="text-align:right">Tokens in phase</th>
+<th scope="col" style="text-align:right">Share labeled <code>math</code></th>
+<th scope="col" style="text-align:right">Implied math tokens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>First 94%</td>
+<td style="text-align:right">23.5T</td>
+<td style="text-align:right">6.4%</td>
+<td style="text-align:right">1,504B</td>
+</tr>
+<tr>
+<td>Last 6%</td>
+<td style="text-align:right">1.5T</td>
+<td style="text-align:right">12.5%</td>
+<td style="text-align:right">187.5B</td>
+</tr>
+</tbody>
+</table></div>
+<p>Of the 1,691.5B tokens labeled <code>math</code>, <strong>1,504B / 1,691.5B ≈ 88.9%</strong> came from phase one. The higher weight in phase two concentrates the remaining 11.1% into just 6% of the run. <a class="step-link" href="#12-how-would-we-test-a-new-mid-training-mixture">Section 12</a> looks at how to test whether that concentration helps.</p>
+<p>Now compare <code>math</code> with <code>stem-sft</code>. Both shares nearly double, but the latter starts from a much larger base. The <code>code</code> share stays at 14% in both phases, while <code>code-sft</code> rises from 3.3% to 6.7%. Combining the two would hide which kind of practice increased.</p>
+<figure class="pt-panel" id="nano-ledger">
+<div class="pt-head"><strong>From sampling weights to token counts</strong><span>25T main run</span></div>
+<div class="wide" tabindex="0"><table><thead><tr><th scope="col">Source</th><th scope="col">Early %</th><th scope="col">Late %</th><th scope="col">Early (B)</th><th scope="col">Late (B)</th></tr></thead>
+<tbody><tr style="--series:var(--pt-s0)">
+<th scope="row"><span aria-label="Web crawl"></span>crawl-medium</th>
+<td>6.8%</td><td>—</td><td>1,598</td><td>—</td></tr><tr style="--series:var(--pt-s0)">
+<th scope="row"><span aria-label="Web crawl"></span>crawl-medium-high</th>
+<td>5.7%</td><td>4.0%</td><td>1,339.5</td><td>60</td></tr><tr style="--series:var(--pt-s0)">
+<th scope="row"><span aria-label="Web crawl"></span>crawl-high</th>
+<td>6.5%</td><td>6.5%</td><td>1,527.5</td><td>97.5</td></tr><tr style="--series:var(--pt-s0)">
+<th scope="row"><span aria-label="Web crawl"></span>crawl++</th>
+<td>2.9%</td><td>—</td><td>681.5</td><td>—</td></tr><tr style="--series:var(--pt-s0)">
+<th scope="row"><span aria-label="Web crawl"></span>syn-crawl-medium-high</th>
+<td>11.7%</td><td>5.0%</td><td>2,749.5</td><td>75</td></tr><tr style="--series:var(--pt-s0)">
+<th scope="row"><span aria-label="Web crawl"></span>syn-crawl-high</th>
+<td>20.4%</td><td>20.4%</td><td>4,794</td><td>306</td></tr><tr style="--series:var(--pt-s1)">
+<th scope="row"><span aria-label="Code"></span>code</th>
+<td>14.0%</td><td>14.0%</td><td>3,290</td><td>210</td></tr><tr style="--series:var(--pt-s1)">
+<th scope="row"><span aria-label="Code"></span>code-sft</th>
+<td>3.3%</td><td>6.7%</td><td>775.5</td><td>100.5</td></tr><tr style="--series:var(--pt-s1)">
+<th scope="row"><span aria-label="Code"></span>nemotron-cc-code</th>
+<td>1.3%</td><td>—</td><td>305.5</td><td>—</td></tr><tr style="--series:var(--pt-s2)">
+<th scope="row"><span aria-label="Math"></span>math</th>
+<td>6.4%</td><td>12.5%</td><td>1,504</td><td>187.5</td></tr><tr style="--series:var(--pt-s3)">
+<th scope="row"><span aria-label="STEM-SFT"></span>stem-sft</th>
+<td>11.1%</td><td>22.3%</td><td>2,608.5</td><td>334.5</td></tr><tr style="--series:var(--pt-s4)">
+<th scope="row"><span aria-label="Multilingual"></span>multilingual</th>
+<td>5.0%</td><td>5.0%</td><td>1,175</td><td>75</td></tr><tr style="--series:var(--pt-s5)">
+<th scope="row"><span aria-label="Other"></span>academic</th>
+<td>4.1%</td><td>2.0%</td><td>963.5</td><td>30</td></tr><tr style="--series:var(--pt-s5)">
+<th scope="row"><span aria-label="Other"></span>wiki</th>
+<td>0.6%</td><td>1.3%</td><td>141</td><td>19.5</td></tr><tr style="--series:var(--pt-s5)">
+<th scope="row"><span aria-label="Other"></span>general-sft</th>
+<td>0.2%</td><td>0.4%</td><td>47</td><td>6</td></tr></tbody></table></div>
+<figcaption>One percentage point corresponds to 235B early tokens or 15B late tokens.
+        Dashes mark categories absent from the second pie in <a href="https://arxiv.org/pdf/2512.20848#page=9">Figure 3</a>.
+        The printed weights total 100.0% and 100.1% after rounding. Counts use those printed weights.
+        Colors match the six groups above.</figcaption>
+</figure>
+<h3>From documents to prediction targets</h3>
+<p>Consider a batch with a web article that contributes 900 valid next-token targets and a code example that contributes 100. The sampler has drawn one document of each type. If we average the negative log probability of the correct next token over all valid positions, code gets 10% of the weight. If we average within each document first and give the two means equal weight, code gets 50%.</p>
+<p>Suppose the article has a mean loss of 2 and the code a mean loss of 4. The two averages are <strong>0.9 × 2 + 0.1 × 4 = 2.2</strong> and <strong>0.5 × 2 + 0.5 × 4 = 3.0</strong>. Every prediction stayed the same. Only the reduction changed. The size of a parameter update also depends on the gradients and optimizer.</p>
+<p>For ordinary next-token training, the model receives the observed prefix at each position and predicts the following token. The target already occurs in the text. This is what makes the objective self-supervised. With natural logarithms, exponentiating the mean cross-entropy gives perplexity. I compare it on the same evaluation text with the same tokenizer, context policy, and target mask. The <a href="https://twist-shan.github.io/posts/2026/07/tokenization/#9-is-stronger-compression-always-better">Tokenization notes</a> discuss what to do when the unit of prediction changes.</p>
+</section><section class="article-section" aria-labelledby="2-what-survives-extraction"><p class="section-label" aria-hidden="true">02</p><h2 id="2-what-survives-extraction">2. What survives extraction?</h2>
+<p>Imagine a calculus handout available as a PDF, an HTML page, and a repost on a homework forum. The PDF contains two columns. The web version renders equations as images. The repost quotes only the final answer. A language classifier might confidently call all three English. Whether any of them teaches the relationship between the question and the answer depends on the extractor.</p>
+<p>Follow one sentence through the pipeline. The extractor skips an equation stored as an image. The cleanup pass removes the fragment left behind.</p>
+<figure aria-label="One sentence at three stages" class="extraction"><div><b>01 · Original handout</b>For <strong>x ≠ 0</strong>, divide both sides by x.</div><div><b>02 · Extracted text</b>For <strong>[missing]</strong>, divide both sides by x.</div><div><b>03 · Cleaned text</b>Divide both sides by x.</div></figure>
+<p>The gap is easy to spot in the middle version. After cleanup, the sentence reads perfectly and the condition is gone. A classifier that rewards fluency could prefer it. I’d keep all three versions for a sample of pages so the team can trace the error back to extraction.</p>
+<h3>Different formats deserve different checks</h3>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Source</th>
+<th scope="col">Failure to look for</th>
+<th scope="col">A useful inspection</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Web pages</td>
+<td>Navigation or related links inserted into the article</td>
+<td>Compare article boundaries across pages from one site</td>
+</tr>
+<tr>
+<td>Papers and books</td>
+<td>Interleaved columns, detached captions, lost formulas</td>
+<td>Read a page across a column break and a page break</td>
+</tr>
+<tr>
+<td>Code and tutorials</td>
+<td>Missing indentation or examples separated from their explanation</td>
+<td>Parse complete snippets and inspect surrounding prose</td>
+</tr>
+<tr>
+<td>Forums</td>
+<td>An answer retained after its question was removed</td>
+<td>Reconstruct the thread and check reply order</td>
+</tr>
+<tr>
+<td>Multilingual pages</td>
+<td>A dominant page language hides a useful minority-language section</td>
+<td>Compare page labels with labels on paragraphs</td>
+</tr>
+</tbody>
+</table></div>
+<p><a href="https://arxiv.org/pdf/2505.09388#page=4">Qwen3</a> used Qwen2.5-VL to read PDF-like material and Qwen2.5 to refine the text. For pages containing code, <a href="https://arxiv.org/pdf/2512.20848#page=4">NVIDIA</a> rendered HTML with Lynx to preserve indentation before further cleanup. The reason becomes obvious if we move a single line in a Python function.</p>
+<figure class="pt-source"><figcaption>Python<button type="button">Copy code</button></figcaption><pre><code class="language-python"><span class="tok-k">def</span> <span class="tok-nf">first_positive</span><span class="tok-p">(</span><span class="tok-n">values</span><span class="tok-p">):</span>
+    <span class="tok-k">for</span> <span class="tok-n">x</span> <span class="tok-ow">in</span> <span class="tok-n">values</span><span class="tok-p">:</span>
+        <span class="tok-k">if</span> <span class="tok-n">x</span> <span class="tok-o">&gt;</span> <span class="tok-mi">0</span><span class="tok-p">:</span>
+            <span class="tok-k">return</span> <span class="tok-n">x</span>
+    <span class="tok-k">return</span> <span class="tok-kc">None</span>
+
+<span class="tok-k">assert</span> <span class="tok-n">first_positive</span><span class="tok-p">([</span><span class="tok-o">-</span><span class="tok-mi">2</span><span class="tok-p">,</span> <span class="tok-mi">4</span><span class="tok-p">])</span> <span class="tok-o">==</span> <span class="tok-mi">4</span>
+</code></pre></figure>
+<p>Indent <code>return None</code> one level further and the function will stop at −2. Both versions parse. The input <code>[-2, 4]</code> exposes the difference. NVIDIA’s separate Python rewriting pipeline includes syntax checks and Pylint. A small behavioral test catches a different class of errors.</p>
+<p>The same PDF may return as a cleaner webpage or a generated question. Give each version its own ID and retain the link to the original. Here is a minimal record for the handout.</p>
+<figure class="pt-source"><figcaption>JSON<button type="button">Copy code</button></figcaption><pre><code class="language-json"><span class="tok-p">{</span>
+<span class="tok-w">  </span><span class="tok-nt">"id"</span><span class="tok-p">:</span><span class="tok-w"> </span><span class="tok-s2">"lecture-07/html/paragraph-19"</span><span class="tok-p">,</span>
+<span class="tok-w">  </span><span class="tok-nt">"source_group"</span><span class="tok-p">:</span><span class="tok-w"> </span><span class="tok-s2">"lecture-07"</span><span class="tok-p">,</span>
+<span class="tok-w">  </span><span class="tok-nt">"snapshot"</span><span class="tok-p">:</span><span class="tok-w"> </span><span class="tok-s2">"v3"</span><span class="tok-p">,</span>
+<span class="tok-w">  </span><span class="tok-nt">"transform"</span><span class="tok-p">:</span><span class="tok-w"> </span><span class="tok-s2">"html-math-preserving-v2"</span><span class="tok-p">,</span>
+<span class="tok-w">  </span><span class="tok-nt">"language"</span><span class="tok-p">:</span><span class="tok-w"> </span><span class="tok-s2">"en"</span><span class="tok-p">,</span>
+<span class="tok-w">  </span><span class="tok-nt">"topic"</span><span class="tok-p">:</span><span class="tok-w"> </span><span class="tok-s2">"calculus"</span><span class="tok-p">,</span>
+<span class="tok-w">  </span><span class="tok-nt">"split"</span><span class="tok-p">:</span><span class="tok-w"> </span><span class="tok-s2">"train"</span>
+<span class="tok-p">}</span>
+</code></pre></figure>
+<p>In production, add a content hash, source and permission records, privacy filters, and the versions of the scorers. Store the family ID before generating new questions so every derivative can inherit the same split.</p>
+</section><section class="article-section" aria-labelledby="3-what-does-a-quality-score-learn"><p class="section-label" aria-hidden="true">03</p><h2 id="3-what-does-a-quality-score-learn">3. What does a quality score learn?</h2>
+<p>A useful first pass removes empty extractions, broken encodings, and repeated page furniture. The more interesting decisions start with text that someone might reasonably want to read. Should a Stack Exchange answer with equations and abbreviations rank below a polished essay? What would happen to a useful bilingual glossary if every short line looked like a fragment?</p>
+<p>The <a href="https://arxiv.org/pdf/2407.21783#page=5">Llama 3 report, Section 3.1</a> describes dedicated extraction and filtering for code and mathematical reasoning. The team also used language-specific rules for multilingual data. <a href="https://arxiv.org/html/2506.20920v1">FineWeb2</a> gives a particularly concrete reason. A repetition test over space-separated words behaves very differently on Chinese text. A preprocessing detail can become a language preference before anyone sets a multilingual sampling weight.</p>
+<h3>Choosing the positive examples</h3>
+<p>A fastText classifier can learn to distinguish desirable examples from random webpages. Which examples should count as desirable? In <a href="https://arxiv.org/html/2406.11794v4">DataComp-LM, Table 5</a>, the authors varied the positive set while keeping the filtering threshold at 10%. Three rows from their 7B-1x comparison tell a useful story.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Positive examples</th>
+<th scope="col" style="text-align:right">Core score</th>
+<th scope="col" style="text-align:right">MMLU</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Wikipedia</td>
+<td style="text-align:right">35.7</td>
+<td style="text-align:right">27.0</td>
+</tr>
+<tr>
+<td>Wikipedia, OpenWebText2, and books</td>
+<td style="text-align:right">37.5</td>
+<td style="text-align:right">24.4</td>
+</tr>
+<tr>
+<td>OpenHermes 2.5 and ELI5</td>
+<td style="text-align:right">41.0</td>
+<td style="text-align:right">29.2</td>
+</tr>
+</tbody>
+</table></div>
+<p>Adding web pages and books to the Wikipedia positives raises Core by 1.8 points and lowers MMLU by 2.6. The OpenHermes and ELI5 combination leads on both. For a multilingual coding assistant, I’d also score debugging tasks in each target language and inspect the rejected pages. Short error messages and bilingual answers can look like poor prose.</p>
+<h3>Testing a filter by continuing training</h3>
+<p>In the original <a href="https://aclanthology.org/2025.acl-long.123.pdf#page=4">Nemotron-CC pipeline</a>, each of three classifiers ranked the documents into 20 bands. The team took the highest of the three ranks. A page ranked 4, 7, and 18 therefore entered band 18. Keeping the maximum gave a specialist classifier a chance to rescue material the other two ranked low.</p>
+<p>The team then started from an 8B checkpoint and spent 50B tokens testing each band. With 66% of the weight on a common mixture and 34% on the candidate, <strong>33B tokens stayed on the base recipe and 17B came from the candidate</strong>. Downstream scores guided the grouping of those 20 bands into five quality levels.</p>
+<p>A different decision arises when the pool is small. In <a href="https://arxiv.org/html/2605.19407v1">A Bitter Lesson for Data Filtering, Figure 1</a>, the authors studied a 670M-token sample of web text. After sufficiently many passes, larger models in that comparison achieved lower mean validation loss on the full pool than on any of five filtered subsets. Their evaluation averaged losses on three corpora. The authors also show that the crossover changes with pool size.</p>
+<p>Filtering out half the tokens doubles the average number of passes needed to fill a fixed budget. I’d keep the quality scores with the documents. Then a longer run can draw on material that a shorter run could afford to skip.</p>
+</section><section class="article-section" aria-labelledby="4-which-copies-should-we-remove"><p class="section-label" aria-hidden="true">04</p><h2 id="4-which-copies-should-we-remove">4. Which copies should we remove?</h2>
+<p>The handout now appears in two web crawls, a PDF collection, a forum, and a set of synthetic questions. If we independently delete duplicate documents within each collection, five versions can survive. A random split of the combined corpus might then put the exercise in validation and its worked answer in training.</p>
+<p>Each decision involves a different comparison.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Operation</th>
+<th scope="col">What gets compared?</th>
+<th scope="col">Decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Corpus deduplication</td>
+<td>Training candidates against one another</td>
+<td>Which copies to keep and how to record multiplicity</td>
+</tr>
+<tr>
+<td>Split construction</td>
+<td>Documents, repositories, or source families</td>
+<td>Which related items must stay on the same side of a split</td>
+</tr>
+<tr>
+<td>Evaluation decontamination</td>
+<td>Training candidates against protected evaluations</td>
+<td>Which overlaps to exclude, investigate, or disclose</td>
+</tr>
+</tbody>
+</table></div>
+<h3>A concrete pipeline from Marin</h3>
+<p><a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">Marin's September 2026 account of Datakit</a> describes a global pass over its sources. First it hashes normalized documents. A changed header can defeat an exact hash, so it also forms overlapping sequences of five words. MinHash gives a compact summary of these sets. Locality-sensitive hashing helps retrieve likely neighbors so the expensive comparison can be restricted to a much smaller number of pairs.</p>
+<p>Consider two pages containing the same tutorial and a different copyright year. Nearly all their five-word sequences match. This is a useful candidate pair. Now consider two tool-use examples with the same template and different arguments. Collapsing them could remove the very variation the model needs. Marin reports this kind of false positive and applies additional checks after candidate retrieval.</p>
+<p>For evaluation overlap, Marin used a separate rule. Slide a 13-word window through a paragraph and count how many eligible windows also occur in protected material. If at least half the occurrences match in any paragraph, flag the document. A copied question inside a long page can trigger the rule even though most of the page is unrelated.</p>
+<p>Try changing a single word near the middle of the question, then one near the beginning. Count how many overlapping windows include the edited word.</p>
+<figure aria-labelledby="ol-title" id="overlap-lab">
+<div class="ol-head">
+<h3 id="ol-title">Can one word hide a copied question?</h3>
+<div aria-label="Web paragraph" class="ol-cases" role="group">
+<button aria-pressed="false" type="button">Exact copy</button>
+<button aria-pressed="true" data-edit="goes" data-word="3" type="button">Edit word 3</button>
+<button aria-pressed="false" data-edit="gradient" data-word="8" type="button">Edit word 8</button>
+</div>
+</div>
+<div class="ol-pair">
+<span class="ol-label">Validation</span>
+<div id="ol-original">A curve <b>passes</b> <mark>through the origin with slope four. What is the equation of its tangent</mark> line there?</div>
+<span class="ol-label">Web paragraph</span>
+<div id="ol-candidate">A curve <b>goes</b> <mark>through the origin with slope four. What is the equation of its tangent</mark> line there?</div>
+</div>
+<div class="ol-controls">
+<div class="ol-label">Choose a window</div>
+<div aria-label="Inspect a 13-word window" class="ol-windows" role="group"></div>
+<span id="ol-where" role="status">Words 4–16 match.</span>
+</div>
+<div aria-atomic="true" class="ol-outcome" role="status">
+<strong id="ol-count">3 of 6 match · Flagged</strong>
+<span id="ol-reason">Only the first three windows contain word 3. Exactly half still match, enough to flag the document.</span>
+</div>
+<figcaption>Handmade example of <a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">Marin’s 50% rule</a>.
+    We split on spaces and count every 13-word window, keeping punctuation. These 18 words give six windows.
+    <span class="ol-static">An exact copy matches all six. Replacing “slope” with “gradient” changes all six.</span>
+</figcaption>
+</figure>
+<p>In the <a href="https://marin.community/blog/2026/11/17/marin-mochi-pretraining-checkpoints/">November Mochi checkpoint release</a>, the team reported benchmark leakage that the original checks had missed. The version of the corpus matters here. A scan run before a new batch of synthetic material arrives says little about the overlap in that batch. <a class="step-link" href="#13-reading-marin-s-runs-from-the-checkpoints">Section 13</a> follows a case where even the on-disk cache changed the answer.</p>
+<h3>What information should survive deduplication?</h3>
+<p>Suppose an answer occurs in 200 independent discussions while another appears in 200 copies of the same mirror. Discarding 199 copies of each still leaves us with different evidence about how widely the material was used. Keeping the source list and cluster size lets us revisit that decision.</p>
+<p><a href="https://arxiv.org/html/2506.20920v1">FineWeb2, Section 4.5</a> uses rejection rates at different duplicate-cluster sizes to guide resampling. In French, documents that appeared once and documents with very many copies both had relatively high rejection rates. Other languages had different curves. Keeping one representative of a cluster preserves the choice of how much weight to give it later.</p>
+</section><section class="article-section" aria-labelledby="5-how-many-times-will-the-model-see-a-source"><p class="section-label" aria-hidden="true">05</p><h2 id="5-how-many-times-will-the-model-see-a-source">5. How many times will the model see a source?</h2>
+<p>The <a href="https://arxiv.org/pdf/2512.13961#page=14">Olmo 3 report, Table 4</a> puts the available pool next to the mixture prepared for the main run. Reading across each row reveals which sources the team planned to revisit.</p>
+<div class="wide" tabindex="0"><table class="pt-pool"><caption>One segment represents one full pass through the available tokens. The scale runs from 0 to 5 passes.</caption>
+<thead>
+<tr>
+<th scope="col">Source</th>
+<th scope="col" style="text-align:right">Available tokens</th>
+<th scope="col" style="text-align:right">Tokens in the 5.93T mix</th>
+<th scope="col" style="text-align:right">Mix divided by pool</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Common Crawl</td>
+<td style="text-align:right">8.14T</td>
+<td style="text-align:right">4.51T</td>
+<td style="text-align:right">0.55×<span aria-hidden="true" class="pool-bar" style="--used:11.00%"></span></td>
+</tr>
+<tr>
+<td>Scientific PDFs</td>
+<td style="text-align:right">972B</td>
+<td style="text-align:right">805B</td>
+<td style="text-align:right">0.83×<span aria-hidden="true" class="pool-bar" style="--used:16.60%"></span></td>
+</tr>
+<tr>
+<td>Stack-Edu</td>
+<td style="text-align:right">137B</td>
+<td style="text-align:right">409B</td>
+<td style="text-align:right">2.99×<span aria-hidden="true" class="pool-bar" style="--used:59.80%"></span></td>
+</tr>
+<tr>
+<td>arXiv with LaTeX</td>
+<td style="text-align:right">21.4B</td>
+<td style="text-align:right">50.8B</td>
+<td style="text-align:right">2.37×<span aria-hidden="true" class="pool-bar" style="--used:47.40%"></span></td>
+</tr>
+<tr>
+<td>FineMath 3+</td>
+<td style="text-align:right">34.1B</td>
+<td style="text-align:right">152B</td>
+<td style="text-align:right">4.46×<span aria-hidden="true" class="pool-bar" style="--used:89.20%"></span></td>
+</tr>
+<tr>
+<td>Wikipedia and Wikibooks</td>
+<td style="text-align:right">3.69B</td>
+<td style="text-align:right">2.51B</td>
+<td style="text-align:right">0.68×<span aria-hidden="true" class="pool-bar" style="--used:13.60%"></span></td>
+</tr>
+</tbody>
+</table></div>
+<p>The <a href="https://arxiv.org/pdf/2512.13961#page=86">7B run</a> used the 5.93T budget. The 32B main run stopped at 5.5T. The last column divides the planned token count by the available count. For Common Crawl, the 0.55× average can include pages sampled several times alongside pages never drawn at all.</p>
+<p>For one source, multiply each stage's token budget by its token share, add the results, and divide by the available tokens in that source. Keep the tokenizer and pool definition fixed. If the team replaces the underlying corpus halfway through, do the accounting by version and check what the two versions share.</p>
+<h3>What if we save the best material for the end?</h3>
+<p>Here is a teaching example with a billion web tokens and 20 million math tokens. We can afford to process a billion tokens in total. Compare two plans.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Plan</th>
+<th scope="col" style="text-align:right">First 800M</th>
+<th scope="col" style="text-align:right">Last 200M</th>
+<th scope="col" style="text-align:right">Total math</th>
+<th scope="col" style="text-align:right">Average math passes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Constant 8%</td>
+<td style="text-align:right">64M</td>
+<td style="text-align:right">16M</td>
+<td style="text-align:right">80M</td>
+<td style="text-align:right">4×</td>
+</tr>
+<tr>
+<td>5% then 20%</td>
+<td style="text-align:right">40M</td>
+<td style="text-align:right">40M</td>
+<td style="text-align:right">80M</td>
+<td style="text-align:right">4×</td>
+</tr>
+</tbody>
+</table></div>
+<p>Both plans use 920M web tokens. Moving <strong>24M math tokens</strong> from the first stage to the second changes the timing while preserving four passes over math. A fair test of timing needs this second calculation. Raising the late share alone would give the model more math in total.</p>
+<p>Set both sliders to 8% to recover the first row. Next, try 0% and 40%. Where do the same 80M math tokens fall now?</p>
+<aside aria-labelledby="mix-title" class="memory-calculator lab" id="mixture-lab">
+<div class="lab-heading">
+<h3 id="mix-title">How many passes over the math data?</h3>
+<button id="mix-reset" type="button">Reset</button>
+</div>
+<div class="controls">
+<label>Pre-training · 800M <span class="share" id="pre-pct">5%</span>
+<input aria-label="Math share during pre-training, percent" id="pre-share" max="100" min="0" type="range" value="5"/></label>
+<label>Mid-training · 200M <span class="share" id="mid-pct">20%</span>
+<input aria-label="Math share during mid-training, percent" id="mid-share" max="100" min="0" type="range" value="20"/></label>
+</div>
+<div class="comparison">
+<div><strong>Selected</strong><div>
+<span id="mix-count">40M + 40M = 80M math tokens</span>
+<div aria-hidden="true" class="bar"><i id="a"></i><i id="b"></i></div>
+</div></div>
+<div><strong>Fixed 8%</strong><div>
+<span>64M + 16M = 80M math tokens</span>
+<div aria-hidden="true" class="bar"><i id="c"></i><i id="d"></i></div>
+</div></div>
+</div>
+<div class="status" id="mix-status" role="status"></div>
+<small>Solid bars show math tokens in pre-training, striped bars in mid-training.
+    Both rows share a scale. Available pools contain 20M math tokens and 1,000M web tokens.</small>
+</aside>
+<p>The <a download="pretraining_recipe.py" href="./pretraining_recipe.py">companion script</a> expresses the same plan in a few lines. Counts below use millions of tokens throughout.</p>
+<figure class="pt-source"><figcaption>Python<button type="button">Copy code</button></figcaption><pre><code class="language-python"><span class="tok-kn">from</span> <span class="tok-nn">pretraining_recipe</span> <span class="tok-kn">import</span> <span class="tok-n">plan_mixture</span>
+
+<span class="tok-n">pools</span> <span class="tok-o">=</span> <span class="tok-p">{</span><span class="tok-s2">"web"</span><span class="tok-p">:</span> <span class="tok-mi">1000</span><span class="tok-p">,</span> <span class="tok-s2">"math"</span><span class="tok-p">:</span> <span class="tok-mi">20</span><span class="tok-p">}</span>
+<span class="tok-n">stages</span> <span class="tok-o">=</span> <span class="tok-p">[</span>
+    <span class="tok-p">(</span><span class="tok-mi">800</span><span class="tok-p">,</span> <span class="tok-p">{</span><span class="tok-s2">"web"</span><span class="tok-p">:</span> <span class="tok-mf">0.95</span><span class="tok-p">,</span> <span class="tok-s2">"math"</span><span class="tok-p">:</span> <span class="tok-mf">0.05</span><span class="tok-p">}),</span>
+    <span class="tok-p">(</span><span class="tok-mi">200</span><span class="tok-p">,</span> <span class="tok-p">{</span><span class="tok-s2">"web"</span><span class="tok-p">:</span> <span class="tok-mf">0.80</span><span class="tok-p">,</span> <span class="tok-s2">"math"</span><span class="tok-p">:</span> <span class="tok-mf">0.20</span><span class="tok-p">}),</span>
+<span class="tok-p">]</span>
+<span class="tok-n">amounts</span><span class="tok-p">,</span> <span class="tok-n">total</span><span class="tok-p">,</span> <span class="tok-n">passes</span> <span class="tok-o">=</span> <span class="tok-n">plan_mixture</span><span class="tok-p">(</span><span class="tok-n">pools</span><span class="tok-p">,</span> <span class="tok-n">stages</span><span class="tok-p">)</span>
+<span class="tok-k">assert</span> <span class="tok-n">total</span> <span class="tok-o">==</span> <span class="tok-p">{</span><span class="tok-s2">"web"</span><span class="tok-p">:</span> <span class="tok-mi">920</span><span class="tok-p">,</span> <span class="tok-s2">"math"</span><span class="tok-p">:</span> <span class="tok-mi">80</span><span class="tok-p">}</span>
+<span class="tok-k">assert</span> <span class="tok-n">passes</span><span class="tok-p">[</span><span class="tok-s2">"math"</span><span class="tok-p">]</span> <span class="tok-o">==</span> <span class="tok-mi">4</span>
+</code></pre></figure>
+<p>How many passes are too many? <a href="https://arxiv.org/abs/2305.16264">Muennighoff et al.</a> found little loss penalty for up to about four passes in their data-constrained experiments. A <a href="https://arxiv.org/html/2605.12715v2">2026 study by Sedova et al.</a> asks a different question. If a scarce target language is embedded in a much larger stream of general text, how often can we reuse the target material? In some of their mixtures the target data supported 15–20 passes. They monitor held-out target loss, which can eventually rise even as training continues.</p>
+<p>For a bilingual run, plot each language’s validation loss against the number of tokens consumed in that language. An average dominated by English can hide the point where the smaller corpus begins to overfit.</p>
+</section><section class="article-section" aria-labelledby="6-how-do-teams-choose-the-weights"><p class="section-label" aria-hidden="true">06</p><h2 id="6-how-do-teams-choose-the-weights">6. How do teams choose the weights?</h2>
+<p>A reasonable first baseline samples each source in proportion to its usable token count. It is easy to reproduce and gives every source the same average number of passes. Its weakness becomes obvious when we try to increase the share of math. A collection called “web” already contains math. Some technical papers in an academic collection contain none.</p>
+<h3>Three ways to organize the same problem</h3>
+<p><strong>Meta starts with categories and small runs.</strong> <a href="https://arxiv.org/pdf/2407.21783#page=6">Llama 3, Section 3.1.2</a> reports roughly 50% general knowledge, 25% math and reasoning, 17% code, and 8% multilingual tokens. The team classified web content, tested mixtures on smaller models, and evaluated a candidate at larger scale. A Spanish programming tutorial could plausibly fit three of those labels. Which category gets the tokens depends on the assignment policy.</p>
+<p><strong>Qwen adds labels at the document level.</strong> The <a href="https://arxiv.org/pdf/2505.09388#page=4">Qwen3 team</a> annotated over 30T tokens along dimensions including field and educational value. Small-model comparisons informed which individual examples to select. This gives a team the option to upweight educational mathematics inside a broad web collection without increasing the weight of every other page in it.</p>
+<p><strong>Marin makes the repetition rate part of the small-scale test.</strong> In its <a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">2026 mixture pipeline</a>, Marin grouped text into 40 topics and five quality bands. Each of the 200 combinations could receive its own weight. The team used 872 small-model runs to fit a regression from mixture weights to evaluation results, then compared promising mixtures against proportional sampling at larger scales.</p>
+<p>Here is the detail I find most useful. Imagine testing the four-pass math recipe on a tenth of the training budget. The small model gets 8M math tokens. With access to the full 20M pool, it could finish without encountering a single repeat. Marin shrinks the candidate pools along with the budget.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Run</th>
+<th scope="col" style="text-align:right">Total budget</th>
+<th scope="col" style="text-align:right">Math at 8%</th>
+<th scope="col" style="text-align:right">Math pool</th>
+<th scope="col" style="text-align:right">Average passes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Intended run</td>
+<td style="text-align:right">1,000M</td>
+<td style="text-align:right">80M</td>
+<td style="text-align:right">20M</td>
+<td style="text-align:right">4.0×</td>
+</tr>
+<tr>
+<td>Small run, full pool</td>
+<td style="text-align:right">100M</td>
+<td style="text-align:right">8M</td>
+<td style="text-align:right">20M</td>
+<td style="text-align:right">0.4×</td>
+</tr>
+<tr>
+<td>Small run, scaled pool</td>
+<td style="text-align:right">100M</td>
+<td style="text-align:right">8M</td>
+<td style="text-align:right">2M</td>
+<td style="text-align:right">4.0×</td>
+</tr>
+</tbody>
+</table></div>
+<p>The last row reproduces the repetition pressure of the intended run. These numbers extend the <a class="step-link" href="#5-how-many-times-will-the-model-see-a-source">Section 5</a> example. Marin’s <a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">actual experiments</a> also test whether the selected mixture beats proportional sampling as model size increases.</p>
+<h3>A short guide to selection methods</h3>
+<p>The choice of method depends on the information available before a run.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">What do we have?</th>
+<th scope="col">What could we try?</th>
+<th scope="col">Where can it go wrong?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A sample of text we want the model to handle</td>
+<td><a href="https://arxiv.org/abs/2302.03169">Importance resampling (DSIR)</a> favors documents whose word patterns are relatively common in the target sample.</td>
+<td>A narrow sample can reward the style of a benchmark.</td>
+</tr>
+<tr>
+<td>A reference model and losses by domain</td>
+<td><a href="https://arxiv.org/abs/2305.10429">DoReMi</a> uses a robust optimization objective to put more weight on domains where a proxy model has high excess loss relative to the reference.</td>
+<td>The reference and domain boundaries help determine which gaps look large.</td>
+</tr>
+<tr>
+<td>A budget for many small runs</td>
+<td><a href="https://arxiv.org/abs/2407.01492">RegMix</a> fits a predictor of performance on mixtures and searches the fitted model.</td>
+<td>A ranking can change with model size, repetition, or the evaluation suite.</td>
+</tr>
+<tr>
+<td>A small, specific validation task</td>
+<td><a href="https://arxiv.org/abs/1703.04730">Influence functions</a> estimate how upweighting an example might affect a prediction. <a href="https://arxiv.org/abs/2402.04333">LESS</a> uses related gradient information for instruction data selection.</td>
+<td>Gradients change with the checkpoint. Evidence from targeted instruction tuning has limited reach for a web-scale pre-training run.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Suppose code occupies 10% of the original tokens and we sample it at 20%. To estimate the original average, give sampled code tokens a weight of 0.10 / 0.20 = 0.5 and web tokens a weight of 0.90 / 0.80 = 1.125. For a coding model, the extra emphasis on code might be exactly what we want. Equal token weights then preserve the new 20% target.</p>
+<p>An extra percentage point of math must come from somewhere. Replacing boilerplate with math and replacing bilingual tutorials with math answer different questions. I’d record the displaced source beside every proposed increase.</p>
+</section><section class="article-section" aria-labelledby="7-when-is-rewriting-better-than-rereading"><p class="section-label" aria-hidden="true">07</p><h2 id="7-when-is-rewriting-better-than-rereading">7. When is rewriting better than rereading?</h2>
+<p>Return to the lecture handout. We could repeat it, turn each section into a question and answer, generate exercises with different numbers, or ask a model to write a new textbook from a topic list. Each option creates more tokens. Only some supply a new problem, and the answers need different checks.</p>
+<p>For a rewrite, we can compare the conditions and conclusions against the original. For a generated arithmetic exercise, we can recompute the answer. For code, we can run tests and inspect failures. A generated explanation can still contain a wrong intermediate step even if its final answer passes. I would record which check each example actually passed.</p>
+<h3>Two useful controls from Nemotron-CC</h3>
+<p>The <a href="https://aclanthology.org/2025.acl-long.123.pdf#page=8">original Nemotron-CC study, Table 10</a> compared four 8B models trained on 1T tokens each. The first pair asks what to do with a weak page. The second asks what to do on the fifth encounter with a strong one.</p>
+<div class="wide" tabindex="0"><table class="pt-pairs">
+<thead>
+<tr>
+<th scope="col">Comparison within a pair</th>
+<th scope="col" style="text-align:right">CommonsenseQA</th>
+<th scope="col" style="text-align:right">HellaSwag</th>
+<th scope="col" style="text-align:right">MMLU</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Blend including lower-ranked original pages</td>
+<td style="text-align:right">36.9</td>
+<td style="text-align:right">75.2</td>
+<td style="text-align:right">48.2</td>
+</tr>
+<tr>
+<td>Rewrite the lower-ranked pages</td>
+<td style="text-align:right">41.6<span class="pt-diff">+4.7</span></td>
+<td style="text-align:right">75.0<span class="pt-diff neg">−0.2</span></td>
+<td style="text-align:right">47.1<span class="pt-diff neg">−1.1</span></td>
+</tr>
+<tr>
+<td>Higher-ranked material repeated eight times</td>
+<td style="text-align:right">47.3</td>
+<td style="text-align:right">74.8</td>
+<td style="text-align:right">53.4</td>
+</tr>
+<tr>
+<td>Replace four of those passes with synthetic variants</td>
+<td style="text-align:right">47.9<span class="pt-diff">+0.6</span></td>
+<td style="text-align:right">74.5<span class="pt-diff neg">−0.3</span></td>
+<td style="text-align:right">53.6<span class="pt-diff">+0.2</span></td>
+</tr>
+</tbody>
+</table></div>
+<p>Rewriting the lower-ranked pages raises CommonsenseQA by 4.7 points and lowers MMLU by 1.1. Replacing four repeats of the higher-ranked pages moves the same scores by +0.6 and +0.2. If a team has already exhausted its supply of new documents, the second pair is the more useful comparison. The cost of generating those variants belongs beside the gain.</p>
+<p>By <a href="https://arxiv.org/pdf/2512.20848#page=5">Nemotron 3 Nano, Section 2.2.3</a>, the team was using Nemotron-CC-v2.1. It extended rewriting to medium-high quality pages from 110 crawl snapshots. Five prompts and Qwen3-30B-A3B produced <strong>2.1T new tokens</strong> for the pool. The opening recipe shows how the sampler used this kind of material. The two named synthetic crawl categories together account for 32.1% of phase one and 25.4% of phase two.</p>
+<h3>What does synthetic data add?</h3>
+<p>The <a href="https://arxiv.org/html/2604.13977v1">FinePhrase preprint, Section 5.1</a> compared formats including tables, tutorials, and question sets. In its 1.2B-model, 21B-token English experiments, structured rewrites helped on several reading and knowledge tasks while the DCLM baseline retained advantages on HellaSwag and PIQA. <a href="https://aclanthology.org/2025.emnlp-main.544/">Kang et al.</a> also study how the answer depends on keeping original material alongside rewrites.</p>
+<p>Repeated generation raises a different question. If each generation learns from material written by its predecessors, what happens to rare examples? In <a href="https://proceedings.mlr.press/v267/kazdan25a.html">Kazdan et al.</a>, replacing the entire dataset with each new generation led to collapse, while accumulating generated material alongside the original data kept losses stable in the setups studied, including language-model fine-tuning.</p>
+<p>For the handout, keep the original, assign every derivative to the same split, and count distinct source documents behind the generated questions. A million questions from ten lectures may cover those lectures thoroughly and still leave most of the course untouched.</p>
+</section><section class="article-section" aria-labelledby="8-what-reaches-the-loss-after-packing"><p class="section-label" aria-hidden="true">08</p><h2 id="8-what-reaches-the-loss-after-packing">8. What reaches the loss after packing?</h2>
+<p>By now the corpus has a split, a set of sampling weights, and perhaps several versions of each document. The training loop still needs a rectangular batch. A common way to avoid wasting positions on padding is to pack multiple documents into one sequence.</p>
+<p>Take two tiny documents, <code>Snow melts</code> and <code>Birds fly</code>. Treat each word as one token and append an end-of-sequence marker to each document. With no beginning-of-document marker, we have six tokens and five input–target pairs.</p>
+
+<p>There are two independent decisions here. At position 3, <strong>the attention mask</strong> determines whether the representation of <code>Birds</code> can use <code>Snow melts</code>. At position 2, <strong>the loss mask</strong> determines whether the model is asked to predict <code>Birds</code> from the end of the previous document.</p>
+<p>In the diagram, select <code>&lt;eos&gt;</code> at position 2 and toggle the boundary loss. Then select <code>Birds</code> and toggle attention across documents. A pipeline that puts a separate beginning token before <code>Birds</code> can use that new position to teach the first word.</p>
+<aside aria-labelledby="pack-title" class="lab" id="packing-lab">
+<div class="pk-heading">
+<h3 id="pack-title">Two documents, five predictions</h3>
+<div id="pack-status" role="status">4 of 5 targets contribute to the loss.</div>
+</div>
+<div class="pk-controls">
+<label><input checked="" disabled="" id="isolate" type="checkbox"/>Restrict attention to each document</label>
+<label><input checked="" disabled="" id="mask" type="checkbox"/>Skip the cross-document target</label>
+</div>
+<div aria-hidden="true" class="pk-docs"><span>Document A</span><span>Document B</span></div>
+<div aria-describedby="pk-help" aria-label="Packed tokens in order" class="pk-strip" role="group">
+<button aria-label="Inspect position 0, Snow" aria-pressed="false" class="pk-token" data-pos="0" disabled="" type="button"><span>0</span>Snow</button><button aria-label="Inspect position 1, melts" aria-pressed="false" class="pk-token" data-pos="1" disabled="" type="button"><span>1</span>melts</button><button aria-label="Inspect position 2, &lt;eos&gt;" aria-pressed="false" class="pk-token" data-pos="2" disabled="" type="button"><span>2</span>&lt;eos&gt;</button><button aria-label="Inspect position 3, Birds" aria-pressed="true" class="pk-token" data-pos="3" disabled="" type="button"><span>3</span>Birds</button><button aria-label="Inspect position 4, fly" aria-pressed="false" class="pk-token" data-next="true" data-pos="4" disabled="" type="button"><span>4</span>fly</button><span class="pk-token pk-end"><span>5</span>&lt;eos&gt;</span>
+</div>
+<div class="pk-layout">
+<div class="pk-matrix">
+<div class="pk-label">Attention by input position</div>
+<table aria-label="Each row shows the input, visible positions 0 to 4, next token and inclusion in the loss">
+<thead><tr><th>Input</th><th>0</th><th>1</th><th>2</th><th>3</th><th>4</th>
+<th>Next</th><th>Loss?</th></tr></thead>
+<tbody id="pack-rows"><tr data-pos="0" data-visible="0"><th scope="row"><span>0</span> Snow</th><td aria-label="visible" data-key="0" data-state="visible"></td><td aria-label="future" data-key="1" data-state="future"></td><td aria-label="future" data-key="2" data-state="future"></td><td aria-label="future" data-key="3" data-state="future"></td><td aria-label="future" data-key="4" data-state="future"></td><td>melts</td><td>Yes</td></tr><tr data-pos="1" data-visible="0, 1"><th scope="row"><span>1</span> melts</th><td aria-label="visible" data-key="0" data-state="visible"></td><td aria-label="visible" data-key="1" data-state="visible"></td><td aria-label="future" data-key="2" data-state="future"></td><td aria-label="future" data-key="3" data-state="future"></td><td aria-label="future" data-key="4" data-state="future"></td><td>&lt;eos&gt;</td><td>Yes</td></tr><tr data-pos="2" data-visible="0, 1, 2"><th scope="row"><span>2</span> &lt;eos&gt;</th><td aria-label="visible" data-key="0" data-state="visible"></td><td aria-label="visible" data-key="1" data-state="visible"></td><td aria-label="visible" data-key="2" data-state="visible"></td><td aria-label="future" data-key="3" data-state="future"></td><td aria-label="future" data-key="4" data-state="future"></td><td>Birds</td><td class="pk-skip">No</td></tr><tr class="pk-selected" data-pos="3" data-visible="3"><th scope="row"><span>3</span> Birds</th><td aria-label="blocked" data-key="0" data-state="blocked"></td><td aria-label="blocked" data-key="1" data-state="blocked"></td><td aria-label="blocked" data-key="2" data-state="blocked"></td><td aria-label="visible" data-key="3" data-state="visible"></td><td aria-label="future" data-key="4" data-state="future"></td><td>fly</td><td>Yes</td></tr><tr data-pos="4" data-visible="3, 4"><th scope="row"><span>4</span> fly</th><td aria-label="blocked" data-key="0" data-state="blocked"></td><td aria-label="blocked" data-key="1" data-state="blocked"></td><td aria-label="blocked" data-key="2" data-state="blocked"></td><td aria-label="visible" data-key="3" data-state="visible"></td><td aria-label="visible" data-key="4" data-state="visible"></td><td>&lt;eos&gt;</td><td>Yes</td></tr></tbody>
+</table>
+<div class="pk-legend">
+<span><i data-state="visible"></i>Visible</span>
+<span><i data-state="blocked"></i>Other document</span>
+<span><i data-state="future"></i>Future</span>
+</div>
+</div>
+<div aria-atomic="true" aria-live="polite" class="pk-detail">
+<div class="pk-label" id="pk-position">Position 3 · Document B</div>
+<div class="pk-pair"><b id="pk-input">Birds</b>
+<span aria-label="predicts">→</span><b id="pk-target">fly</b></div>
+<div class="pk-label">Visible context</div>
+<div id="pk-context">Birds</div>
+<div id="pk-verdict">Included in loss</div>
+<div id="pk-explain">The first word of B can see itself. Attention stops at the document boundary.</div>
+</div>
+</div>
+<div id="pk-help"><span>Choose an input token or a row. Use the arrow keys to step through predictions. </span>
+    Position 5 is only a target. Each &lt;eos&gt; closes its own document.</div>
+</aside>
+<p><a href="https://arxiv.org/pdf/2412.19437#page=22">DeepSeek-V3</a> packed documents and allowed attention across samples. <a href="https://arxiv.org/pdf/2606.19348#page=24">DeepSeek-V4</a> kept document packing and turned on sample-level attention masking. In the diagram, that changes what position 3 sees. Position 2’s loss is a separate configuration choice.</p>
+<p>DeepSeek-V3 also applies fill-in-the-middle at a rate of 0.1 before packing. Take <code>a = price * count</code> and hide the middle <code>price</code>. The training order becomes prefix <code>a =</code>, suffix <code>* count</code>, then <code>price</code>, with special tokens separating the pieces. Predicting the missing word now uses both sides of the original expression. The 0.1 controls how often this transformation is applied to documents.</p>
+<h3>A small implementation check</h3>
+<figure class="pt-source"><figcaption>Python<button type="button">Copy code</button></figcaption><pre><code class="language-python"><span class="tok-kn">from</span> <span class="tok-nn">pretraining_recipe</span> <span class="tok-kn">import</span> <span class="tok-n">packed_rows</span>
+
+<span class="tok-n">docs</span> <span class="tok-o">=</span> <span class="tok-p">[[</span><span class="tok-s2">"Snow"</span><span class="tok-p">,</span> <span class="tok-s2">"melts"</span><span class="tok-p">],</span> <span class="tok-p">[</span><span class="tok-s2">"Birds"</span><span class="tok-p">,</span> <span class="tok-s2">"fly"</span><span class="tok-p">]]</span>
+<span class="tok-n">rows</span> <span class="tok-o">=</span> <span class="tok-n">packed_rows</span><span class="tok-p">(</span><span class="tok-n">docs</span><span class="tok-p">,</span> <span class="tok-n">isolate</span><span class="tok-o">=</span><span class="tok-kc">True</span><span class="tok-p">,</span> <span class="tok-n">mask_boundary</span><span class="tok-o">=</span><span class="tok-kc">True</span><span class="tok-p">)</span>
+<span class="tok-k">assert</span> <span class="tok-n">rows</span><span class="tok-p">[</span><span class="tok-mi">1</span><span class="tok-p">]</span><span class="tok-o">.</span><span class="tok-n">score</span> <span class="tok-ow">and</span> <span class="tok-n">rows</span><span class="tok-p">[</span><span class="tok-mi">1</span><span class="tok-p">]</span><span class="tok-o">.</span><span class="tok-n">target</span> <span class="tok-o">==</span> <span class="tok-s2">"&lt;eos&gt;"</span>
+<span class="tok-k">assert</span> <span class="tok-ow">not</span> <span class="tok-n">rows</span><span class="tok-p">[</span><span class="tok-mi">2</span><span class="tok-p">]</span><span class="tok-o">.</span><span class="tok-n">score</span>
+<span class="tok-k">assert</span> <span class="tok-n">rows</span><span class="tok-p">[</span><span class="tok-mi">3</span><span class="tok-p">]</span><span class="tok-o">.</span><span class="tok-n">visible</span> <span class="tok-o">==</span> <span class="tok-p">(</span><span class="tok-mi">3</span><span class="tok-p">,)</span>
+<span class="tok-k">assert</span> <span class="tok-nb">sum</span><span class="tok-p">(</span><span class="tok-n">row</span><span class="tok-o">.</span><span class="tok-n">score</span> <span class="tok-k">for</span> <span class="tok-n">row</span> <span class="tok-ow">in</span> <span class="tok-n">rows</span><span class="tok-p">)</span> <span class="tok-o">==</span> <span class="tok-mi">4</span>
+</code></pre></figure>
+<p>This code lists the visible positions so we can inspect them. A large training job can communicate document boundaries to a compatible attention implementation without materializing a list of visible indices at every position.</p>
+<p>For the training loop, a particularly useful test comes from <a class="step-link" href="#1-what-does-a-training-recipe-count">Section 1</a>. Split the same batch into two microbatches, one with 900 targets and one with 100. With randomness disabled, accumulating their loss sums and dividing by 1,000 should reproduce the per-token gradient of the combined batch up to numerical precision. Averaging their means would give the short example five times its intended weight.</p>
+<p>In a distributed implementation, count valid targets over the entire update and account for whether the collective sums or averages gradients. A worker whose local batch has zero valid targets must still participate in the collective. A globally empty update needs explicit handling before division. The <a href="https://twist-shan.github.io/posts/2026/08/optimizer/#7-the-schedule-clipping-and-precision-are-part-of-the-training-algorithm">optimizer notes, Section 7</a> cover the order of accumulation, clipping, and stepping.</p>
+</section><section class="article-section" aria-labelledby="9-how-do-scaling-laws-guide-a-training-run"><p class="section-label" aria-hidden="true">09</p><h2 id="9-how-do-scaling-laws-guide-a-training-run">9. How do scaling laws guide a training run?</h2>
+<p>Suppose we have <strong>4.8 × 10²⁰ FLOPs</strong> for one dense model. We can train 1B parameters on 80B tokens, 2B on 40B, or 4B on 20B. Which run would you launch? All three fit the budget. Only one of them gives the model eight passes over our math collection.</p>
+<h3>Which runs can we afford?</h3>
+<p>Let <strong>N</strong> count non-embedding parameters and <strong>D</strong> count tokens processed, including repeats. For a first estimate, <a href="https://arxiv.org/pdf/2001.08361#page=7">Kaplan et al., Section 2.1</a> count about two operations per weight per token in the forward pass and twice that work in the backward pass. This gives <strong>C ≈ 6ND</strong> training FLOPs. At fixed C, doubling N halves the number of tokens we can process. For a long context, I’d price attention separately and measure the actual step time.</p>
+<p>Give math 10% of the mixture and assume we have 1B distinct math tokens. The other 90% comes from a large web pool.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col" style="text-align:right">Parameters</th>
+<th scope="col" style="text-align:right">Processed tokens</th>
+<th scope="col" style="text-align:right">Tokens per parameter</th>
+<th scope="col" style="text-align:right">Math tokens</th>
+<th scope="col" style="text-align:right">Average math passes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">1B</td>
+<td style="text-align:right">80B</td>
+<td style="text-align:right">80</td>
+<td style="text-align:right">8B</td>
+<td style="text-align:right">8×</td>
+</tr>
+<tr>
+<td style="text-align:right">2B</td>
+<td style="text-align:right">40B</td>
+<td style="text-align:right">20</td>
+<td style="text-align:right">4B</td>
+<td style="text-align:right">4×</td>
+</tr>
+<tr>
+<td style="text-align:right">4B</td>
+<td style="text-align:right">20B</td>
+<td style="text-align:right">5</td>
+<td style="text-align:right">2B</td>
+<td style="text-align:right">2×</td>
+</tr>
+</tbody>
+</table></div>
+<p>The 2B row is easy to check. Divide 4.8 × 10²⁰ by 6 × 2 billion to get 40B tokens. Of those, 4B go to math. If validation loss in that domain starts climbing after four passes, the 1B run will spend half its budget beyond that point. Changing model size has changed the data experiment. To pick a winner we need to know how well each model uses those tokens.</p>
+<h3>How do we find the best split?</h3>
+<p>An <strong>IsoFLOP</strong> curve compares runs with the same total training compute. Train several sizes, give each its corresponding token budget, and score the final checkpoints on the same validation set. At the short end, a large model gets little practice. At the long end, a small model can run out of capacity. The lowest part of the curve tells us which trade-offs worked for this recipe.</p>
+<p><a href="https://arxiv.org/pdf/2407.21783#page=7">Meta’s Llama 3 team</a> did this at ten budgets from 6 × 10¹⁸ to 10²² FLOPs. Across all the sweeps, models ranged from 40M to 16B parameters. The team used a subset of sizes at each budget, kept the batch size fixed within that budget, and adjusted the peak learning rate with model size.</p>
+<p>Start at 10²¹ FLOPs and zoom in. The runs at about <strong>49.2B and 64.4B tokens</strong> reach validation losses of 0.7364 and 0.7363. That is 31% more tokens for a loss difference of about 0.0001. Both cost the same because the longer run trains a smaller model. Zoom out and change the budget to see how the low point moves.</p>
+<figure aria-labelledby="iso-title" class="pt-panel" id="scaling-lab">
+<div class="pt-head"><strong id="iso-title">How many tokens at the same cost?</strong>
+<span>Llama 3 · 133 runs</span></div>
+<div data-sweeps='[{"label":"6\u00d710\u00b9\u2078","flops":6000000000000000000,"rows":[[1579584783,0.91984694],[1842848913,0.91181889],[2384185781,0.90907934],[2649095312,0.90459924],[2980232226,0.90094239],[3273013512,0.90057511],[3682140201,0.90046498],[4155443625,0.9028802],[4208160230,0.89703642],[4986532350,0.90104151],[6152737495,0.90603109],[6233165436,0.90067339],[7572599993,0.90614324],[9844379989,0.9114374],[12771532940,0.91841027],[17029898411,0.9321895]],"best":8,"fit":[4408538407,0.90025953]},{"label":"10\u00b9\u2079","flops":10000000000000000000,"rows":[[1565967673,0.90080854],[1630212500,0.90217164],[1852514205,0.89644275],[2145016447,0.8918649],[2303561141,0.88897767],[2621244588,0.88304546],[2632641304,0.88427171],[3071414854,0.88031927],[3311369139,0.88572838],[3973642967,0.88105526],[4415158852,0.878755],[4967053708,0.87738688],[5455022519,0.87273676],[6136900333,0.87810952],[6925739373,0.88227884],[10254562488,0.88918986],[16407299975,0.89937461]],"best":12,"fit":[5135287441,0.87804836]},{"label":"3\u00d710\u00b9\u2079","flops":30000000000000000000,"rows":[[1476276026,0.88426786],[1930514803,0.86516202],[2392259657,0.8565908],[2660921630,0.85439155],[2980232226,0.84848292],[3386627529,0.84613567],[3613771550,0.84391602],[4085133056,0.84234107],[4697903014,0.83978209],[4890637497,0.8400324],[5557542609,0.83854216],[5897800320,0.83913968],[6910683418,0.83612974],[7897923905,0.83484556],[11920928891,0.84051607],[14901161112,0.84169852]],"best":13,"fit":[7558484952,0.83571367]},{"label":"6\u00d710\u00b9\u2079","flops":60000000000000000000,"rows":[[2952552050,0.84843346],[3861029603,0.83124717],[4325053569,0.82770046],[5358661629,0.82031529],[5960464449,0.81932436],[6089388215,0.81930604],[6773255055,0.81718681],[7227543097,0.81769981],[8170266109,0.81480653],[9395806024,0.81412553],[9781274989,0.81550375],[11115085214,0.81497805],[12870098667,0.81314066],[13821366829,0.8131129],[15727467509,0.81367686],[18428489101,0.81462249]],"best":13,"fit":[11533363860,0.81263111]},{"label":"10\u00b2\u2070","flops":100000000000000000000,"rows":[[3344817313,0.83332294],[3915883683,0.82826676],[4920920082,0.81821463],[8869738760,0.79964954],[10348028552,0.79761496],[11288758420,0.79696342],[12045905157,0.79784083],[13617110176,0.79637197],[15659676701,0.79696863],[16302124976,0.79745198],[18525142016,0.79891322],[19659334383,0.79859051],[21450164437,0.79956932],[23035611373,0.79918164],[26326412994,0.80107018],[33113691339,0.80922406],[49670536995,0.8169468],[69257393614,0.83303979]],"best":7,"fit":[15321611243,0.79682065]},{"label":"3\u00d710\u00b2\u2070","flops":300000000000000000000,"rows":[[10034451930,0.77811798],[10686548994,0.77673605],[14762760234,0.7686182],[18922109344,0.76407196],[23922596533,0.76450884],[29802322208,0.7643572],[30446941037,0.76424556],[33866275233,0.7655057],[36137715442,0.76731636],[40851330495,0.7677956],[46979030065,0.77085734],[48906374887,0.77162155],[55575426003,0.77495582],[58978003102,0.77393804]],"best":3,"fit":[25309178498,0.76407814]},{"label":"6\u00d710\u00b2\u2070","flops":600000000000000000000,"rows":[[13623918731,0.76791961],[23495302065,0.75368148],[33462256511,0.74808142],[43250535619,0.74783489],[47845193042,0.74861071],[50458958215,0.74901272],[53218432490,0.74917003],[53586616202,0.74927007],[60893882043,0.75179098],[67732550430,0.75187844],[72275430847,0.75360615],[81702660951,0.75553059]],"best":3,"fit":[40966017670,0.74813039]},{"label":"10\u00b2\u00b9","flops":1000000000000000000000,"rows":[[16894740487,0.75547331],[22174346885,0.74695957],[33448173069,0.73883384],[39158836761,0.73758459],[49209200738,0.73644508],[64350493260,0.7363371],[72084226003,0.73699261],[84098263662,0.73897206],[103480285350,0.74174732],[112887584009,0.74342563],[156596766744,0.75162904],[185251419846,0.75627024]],"best":5,"fit":[54602001427,0.73604213]},{"label":"3\u00d710\u00b2\u00b9","flops":3000000000000000000000,"rows":[[68119593575,0.71302185],[100344519130,0.71128828],[106865489763,0.71253955],[117476510186,0.71180871],[127744197929,0.71229511],[147627602093,0.71337917]],"best":1,"fit":[98166466556,0.71173704]},{"label":"10\u00b2\u00b2","flops":10000000000000000000000,"rows":[[99465405694,0.70372905],[116871851678,0.69764173],[147828979033,0.69553339],[221743468484,0.6935733],[391588366941,0.69634257],[1034802851745,0.71905273]],"best":3,"fit":[238237963609,0.69311418]}]' hidden="" id="iso-active">
+<div class="iso-label">Training budget in FLOPs</div>
+<div aria-label="Training budget in FLOPs" class="iso-budgets" role="group"><button aria-pressed="false" data-budget="0" type="button">6×10¹⁸</button><button aria-pressed="false" data-budget="1" type="button">10¹⁹</button><button aria-pressed="false" data-budget="2" type="button">3×10¹⁹</button><button aria-pressed="false" data-budget="3" type="button">6×10¹⁹</button><button aria-pressed="false" data-budget="4" type="button">10²⁰</button><button aria-pressed="false" data-budget="5" type="button">3×10²⁰</button><button aria-pressed="false" data-budget="6" type="button">6×10²⁰</button><button aria-pressed="false" data-budget="7" type="button">10²¹</button><button aria-pressed="false" data-budget="8" type="button">3×10²¹</button><button aria-pressed="false" data-budget="9" type="button">10²²</button></div>
+<div class="iso-top"><span>Validation loss (NLL) ↓</span>
+<label><input id="iso-zoom" type="checkbox"/>Zoom to this budget</label></div>
+<div aria-label="Validation loss by training tokens" id="iso-plot" role="img"></div>
+<div class="iso-x">Training tokens · log scale</div>
+<div class="iso-controls">
+<label for="iso-pick" id="iso-rank">Select a run</label>
+<input id="iso-pick" max="12" min="1" step="1" type="range" value="5"/>
+<button id="iso-best" type="button">Best observed</button>
+</div>
+<div aria-live="polite" class="iso-values" role="status">
+<div><span>Selected run</span><b></b><small></small></div>
+<div><span>Best observed</span><b></b><small></small></div>
+<div><span>Fitted minimum</span><b></b><small></small></div>
+</div>
+</div>
+<details id="iso-summary"><summary>Compare the ten budgets</summary>
+<div class="wide" tabindex="0"><table><thead><tr><th scope="col">FLOPs</th><th scope="col">Runs</th><th scope="col">Best tokens</th><th scope="col">Best loss</th>
+<th scope="col">Fit tokens</th><th scope="col">Fit loss</th></tr></thead><tbody><tr><th scope="row">6×10¹⁸</th><td>16</td>
+<td>4.21B</td><td>0.8970</td><td>4.41B</td><td>0.9003</td></tr><tr><th scope="row">10¹⁹</th><td>17</td>
+<td>5.46B</td><td>0.8727</td><td>5.14B</td><td>0.8780</td></tr><tr><th scope="row">3×10¹⁹</th><td>16</td>
+<td>7.9B</td><td>0.8348</td><td>7.56B</td><td>0.8357</td></tr><tr><th scope="row">6×10¹⁹</th><td>16</td>
+<td>13.8B</td><td>0.8131</td><td>11.5B</td><td>0.8126</td></tr><tr><th scope="row">10²⁰</th><td>18</td>
+<td>13.6B</td><td>0.7964</td><td>15.3B</td><td>0.7968</td></tr><tr><th scope="row">3×10²⁰</th><td>14</td>
+<td>18.9B</td><td>0.7641</td><td>25.3B</td><td>0.7641</td></tr><tr><th scope="row">6×10²⁰</th><td>12</td>
+<td>43.3B</td><td>0.7478</td><td>41B</td><td>0.7481</td></tr><tr><th scope="row">10²¹</th><td>12</td>
+<td>64.4B</td><td>0.7363</td><td>54.6B</td><td>0.7360</td></tr><tr><th scope="row">3×10²¹</th><td>6</td>
+<td>100B</td><td>0.7113</td><td>98.2B</td><td>0.7117</td></tr><tr><th scope="row">10²²</th><td>6</td>
+<td>222B</td><td>0.6936</td><td>238B</td><td>0.6931</td></tr></tbody></table></div>
+</details>
+<figcaption>Approximate values read from the vector markers in
+        <a href="https://arxiv.org/pdf/2407.21783v3#page=8">Meta’s Figure 2</a>.
+        Each line connects measurements at one budget. The solid dot is the best observed run in the selected sweep.
+        The diamond marks the minimum of Meta’s fitted curve.
+        <a download="pretraining_llama3.csv" href="./pretraining_llama3.csv">Download the 133 measurements (CSV) ↓</a>
+</figcaption>
+</figure>
+<p>The best <strong>observed</strong> loss in that sweep came at about 64.4B tokens. Meta fit a quadratic to all twelve measurements. Its <strong>estimated</strong> minimum lands at about 54.6B tokens, between runs. If the best dot sits at the very edge of a sweep, I’d run one more size on that side before fitting.</p>
+<p><a href="https://arxiv.org/abs/2603.22339">Czech et al.</a> show how fitting a symmetric parabola to an asymmetric loss curve can move the estimated optimum, even with noise-free observations. One quick check is to fit again without the two outermost points. If the recommended model size moves substantially, spend the next trial closer to the apparent minimum.</p>
+<h3>Where did 20 tokens per parameter come from?</h3>
+<p>Once we have a preferred split at each budget, we can ask how fast the two quantities grow. A <strong>power law</strong> says that multiplying compute by the same factor each time multiplies the preferred parameter count and token count by roughly fixed factors. On a plot with both axes logarithmic, that gives a straight line. Its slope is the exponent.</p>
+<p>The last two columns below translate the <a href="https://arxiv.org/pdf/2203.15556#page=8">exponents in Chinchilla, Table 2</a> into a concrete decision. What happens when we get four times the compute?</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Estimate</th>
+<th scope="col" style="text-align:right">Parameter exponent</th>
+<th scope="col" style="text-align:right">Token exponent</th>
+<th scope="col" style="text-align:right">Model size at 4× compute</th>
+<th scope="col" style="text-align:right">Tokens at 4× compute</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://arxiv.org/pdf/2001.08361#page=20">Kaplan et al.</a></td>
+<td style="text-align:right">0.73</td>
+<td style="text-align:right">0.27</td>
+<td style="text-align:right">2.75×</td>
+<td style="text-align:right">1.45×</td>
+</tr>
+<tr>
+<td>Chinchilla · best points across training curves</td>
+<td style="text-align:right">0.50</td>
+<td style="text-align:right">0.50</td>
+<td style="text-align:right">2.00×</td>
+<td style="text-align:right">2.00×</td>
+</tr>
+<tr>
+<td>Chinchilla · IsoFLOP sweeps</td>
+<td style="text-align:right">0.49</td>
+<td style="text-align:right">0.51</td>
+<td style="text-align:right">1.97×</td>
+<td style="text-align:right">2.03×</td>
+</tr>
+<tr>
+<td>Chinchilla · joint fit of loss to size and tokens</td>
+<td style="text-align:right">0.46</td>
+<td style="text-align:right">0.54</td>
+<td style="text-align:right">1.89×</td>
+<td style="text-align:right">2.11×</td>
+</tr>
+</tbody>
+</table></div>
+<p>For example, four raised to 0.5 is two. Starting at 2B parameters and 40B tokens, the square-root rule takes us to <strong>4B parameters and 80B tokens</strong>. The ratio stays at 20. Starting at 2B and 60B would preserve a ratio of 30 just as well. The slope tells us how to grow. We still need a starting point.</p>
+<p><a href="https://arxiv.org/pdf/2203.15556#page=8">Hoffmann et al., Table 3</a> give that starting point for their recipe. One fit projected 20.2B tokens for 1B parameters and 205.1B for 10B. The <a href="https://arxiv.org/pdf/2203.15556#page=3">70B Chinchilla run</a> used 1.4T tokens. That last division gives <strong>20 tokens per parameter</strong>. For our 4.8 × 10²⁰ FLOP example, I’d center the sweep on the 2B model and test the 1B and 4B alternatives.</p>
+<p>Why did the estimates change so much from Kaplan to Chinchilla? <a href="https://arxiv.org/abs/2406.19146">Porian et al.</a> reproduced the comparison and traced much of the difference to three choices. They counted the output layer’s computation, shortened warmup, and tuned the optimizer for different scales. Imagine a 2,000-step warmup in a 5,000-step run and a 50,000-step run. It consumes 40% of one run and 4% of the other. A scaling study can end up measuring which run had time to finish warming up.</p>
+<h3>What can the small runs predict?</h3>
+<p><a href="https://arxiv.org/pdf/2407.21783#page=8">Meta’s extrapolation</a> went from a largest sweep budget of 10²² FLOPs to a planned <strong>3.8 × 10²⁵ FLOPs</strong>, a factor of 3,800. The fitted split suggested 402B parameters and 16.55T tokens. The <a href="https://arxiv.org/pdf/2407.21783#page=1">flagship run</a> used 405B and 15.6T, about 39 tokens per parameter. The curves had flattened near their minima. Several nearby configurations looked competitive.</p>
+<p>How sensitive is a forecast over that distance? Take the fitted minimum of the last sweep alone, about 238B tokens at 10²² FLOPs. With a token exponent of 0.50, multiply 238B by the square root of 3,800 to get <strong>14.7T tokens</strong>. Move the exponent to 0.55 and the estimate becomes <strong>22.2T</strong>. This calculation fixes one point to isolate the effect of the slope. Meta estimated both the slope and the starting level from all ten budgets.</p>
+<figure aria-labelledby="growth-title" class="pt-panel" id="forecast-lab">
+<div class="pt-head"><strong id="growth-title">How far are we extrapolating?</strong>
+<span>10²² → 3.8 × 10²⁵ FLOPs</span></div>
+<div hidden="" id="growth-active">
+<div class="growth-key">
+<span>Training tokens</span>
+<span>◆ Sweep minima</span><span>● Your projection</span><span>□ Meta’s forecast</span>
+</div>
+<div aria-label="Token count by compute budget" id="growth-plot" role="img"></div>
+<div class="iso-x">Training FLOPs · both axes use log scales</div>
+<div class="growth-controls">
+<label for="growth-slope">Token exponent <output for="growth-slope">0.50</output></label>
+<input id="growth-slope" max="60" min="45" step="1" type="range" value="50"/>
+<button id="growth-reset" type="button">Reset</button>
+</div>
+</div>
+<div id="growth-result" role="status">238B × 3,800<sup>0.50</sup> ≈ <b>14.7T</b> tokens</div>
+<figcaption>The ten diamonds come from the fitted minima above. The dashed line starts at the last
+        diamond and varies with the slider. The square stays at <a href="https://arxiv.org/pdf/2407.21783v3#page=8">Meta’s
+        published estimate of 16.55T tokens</a>.</figcaption>
+</figure>
+<h3>From validation loss to task accuracy</h3>
+<p>Three predictions often get called “the scaling law.” They need different measurements.</p>
+<ol>
+<li><strong>Which size should we train?</strong> Fit the location of the minimum across budgets. This gives the split we just worked through.</li>
+<li><strong>How low will validation loss go?</strong> Fit the loss at those minima. In <a href="https://arxiv.org/pdf/2203.15556#page=6">Chinchilla’s joint fit</a>, loss has a floor, a penalty for limited model size, and a penalty for limited training data. Along the fitted optimum, the gap above the floor shrinks by a fixed fraction each time compute quadruples. As a simple example, suppose the fitted floor is 1.50 and two successive losses are 2.00 and 1.90. The gap shrank from 0.50 to 0.40. Another 4× would predict a gap of 0.32 and a loss of <strong>1.82</strong>.</li>
+<li><strong>How many questions will the model answer correctly?</strong> <a href="https://arxiv.org/pdf/2407.21783#page=9">Meta’s task forecast</a> first predicted the loss on correct answers, normalized by answer length in characters. The team then used small runs and older Llama 2 models to fit an S-shaped curve from that task-specific loss to accuracy. A correct answer can become more probable for a long time before it overtakes the best wrong answer.</li>
+</ol>
+<p>Before trusting a forecast, I’d hide the two largest budgets and repeat the whole procedure. Record the proposed size, the predicted loss, and how much worse the proposed run scores than the best available run at that budget. A size prediction can be quite far off while costing very little loss on a flat curve. In <a class="step-link" href="#13-reading-marin-s-runs-from-the-checkpoints">Section 13</a>, Marin’s first held-out scale looked reassuring. The next one revealed a data problem.</p>
+<p>Finally, go back to our 4B, 80B plan at four times the original budget. Keeping math at 10% now means <strong>eight passes</strong>. To preserve the four-pass condition from the 2B run, we need 2B distinct math tokens or a 5% math share. With the smaller share, 4B tokens move back to the web pool. The scaling forecast gives the data team a concrete collection target.</p>
+<h3>From FLOPs to days</h3>
+<p>At a hypothetical <strong>cluster-wide</strong> 500,000 tokens per second, the 80B-token plan takes 160,000 seconds, or about 1.85 days of active training. If the cluster spends 90% of its allocated time training at that speed, reserve about 2.06 days. A throughput measurement that already includes interruptions should be used directly.</p>
+<p>Measure throughput using the intended sequence lengths and storage paths. A single slow data worker can leave its peers waiting at synchronization points. Log processed tokens per second, valid targets per second, time waiting for data, and time spent saving or evaluating. Model FLOPs utilization compares estimated model computation per second with hardware peak throughput. Padding can keep an accelerator busy while adding no useful targets.</p>
+<p>For an example with real hardware, take the 7B run in <a href="https://arxiv.org/pdf/2512.13961#page=85">Olmo 3, Tables 34–35</a>. Multiply the number of sequences by their length to get positions per update. Divide the stage budget by that number to estimate the update count.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Phase</th>
+<th scope="col" style="text-align:right">Sequences per update</th>
+<th scope="col" style="text-align:right">Length</th>
+<th scope="col" style="text-align:right">Positions per update</th>
+<th scope="col" style="text-align:right">Budget</th>
+<th scope="col" style="text-align:right">Approx. updates</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pre-training</td>
+<td style="text-align:right">512</td>
+<td style="text-align:right">8,192</td>
+<td style="text-align:right">4,194,304</td>
+<td style="text-align:right">5.93T</td>
+<td style="text-align:right">1.41M</td>
+</tr>
+<tr>
+<td>Mid-training</td>
+<td style="text-align:right">256</td>
+<td style="text-align:right">8,192</td>
+<td style="text-align:right">2,097,152</td>
+<td style="text-align:right">100B</td>
+<td style="text-align:right">47.7K</td>
+</tr>
+<tr>
+<td>Long context</td>
+<td style="text-align:right">64</td>
+<td style="text-align:right">65,536</td>
+<td style="text-align:right">4,194,304</td>
+<td style="text-align:right">50B</td>
+<td style="text-align:right">11.9K</td>
+</tr>
+</tbody>
+</table></div>
+<p>The last stage processes half as many tokens as mid-training and twice as many positions per update. It takes about a quarter as many updates. How much time does that save?</p>
+<p>Near the end of mid-training, 128 H100s each processed about 8,500 tokens per second, or <strong>1.09M tokens per second</strong> together. For long context, 256 H100s each processed about 4,000, or <strong>1.02M</strong> together. At those rates a mid-training update takes about 1.9 seconds and a long-context update about 4.1 seconds. The last stage would finish in about half the time on twice the hardware. The team improved throughput during training, so these estimates describe the final configurations.</p>
+</section><section class="article-section" aria-labelledby="10-why-did-training-loss-jump"><p class="section-label" aria-hidden="true">10</p><h2 id="10-why-did-training-loss-jump">10. Why did training loss jump?</h2>
+<p>A loss spike is easy to see. A data error can be harder to recognize because a model can learn the wrong distribution quite smoothly.</p>
+<p>Imagine changing the math share from 5% to 20%. The model’s mean losses on web and math stay at 2 and 4. The training average jumps from <strong>2.1 to 2.4</strong> with the weights frozen. Recompute both checkpoints on the original mixture and the apparent regression disappears.</p>
+<figure aria-labelledby="loss-title" class="pt-panel" id="loss-lab">
+<div class="pt-head"><strong id="loss-title">Did prediction get worse?</strong>
+<button id="loss-reset" type="button">Reset</button></div>
+<div class="pt-knobs">
+<label>New math share <output for="loss-share">20%</output>
+<input id="loss-share" max="100" min="0" type="range" value="20"/></label>
+<label>New math loss <output for="loss-math">4.0</output>
+<input id="loss-math" max="6" min="0" step="0.1" type="range" value="4"/></label>
+</div>
+<div class="pt-lossrows">
+<div><span>Original · 5% math</span><span class="pt-track"><i style="width:31.6667%"></i><i style="width:3.3333%"></i></span><b>2.10</b></div>
+<div><span>New mixture</span><span class="pt-track"><i style="width:26.6667%"></i><i style="width:13.3333%"></i></span><b>2.40</b></div>
+<div><span>New losses at 5%</span><span class="pt-track"><i style="width:31.6667%"></i><i style="width:3.3333%"></i></span><b>2.10</b></div>
+</div>
+<div id="loss-expression" role="status">0.80 × 2.0 + 0.20 × 4.0 = 2.40</div>
+<figcaption>Illustrative loss in nats per target. The solid segment is the web contribution and the striped segment is math.
+    Web loss stays at 2.0. Try lowering math loss to 3.0 while keeping its new share at 20%.</figcaption>
+</figure>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Observation</th>
+<th scope="col">First check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Training loss jumps, fixed validation losses stay flat</td>
+<td>Inspect the source counts, active masks, sequence lengths, and document order on both sides of the jump.</td>
+</tr>
+<tr>
+<td>Loss becomes non-finite across several sources</td>
+<td>Recover the affected batch IDs and inspect gradient norms, precision, and the last finite checkpoint.</td>
+</tr>
+<tr>
+<td>Validation loss improves abruptly on just one benchmark</td>
+<td>Search the newly introduced shards for question text, answer formats, and related source documents.</td>
+</tr>
+<tr>
+<td>A small language keeps improving on train but deteriorates on validation</td>
+<td>Plot the gap against that language's cumulative passes and inspect repeated examples.</td>
+</tr>
+</tbody>
+</table></div>
+<p>A fixed validation set dominated by English can miss a problem confined to a small language. Keep per-source curves beside the aggregate so a flat average is interpretable.</p>
+<h3>What does it mean to resume?</h3>
+<p>For a staged run, save the model, optimizer, scheduler, any loss-scaler state, the update and token counters, and the random states. The data side needs the manifest version, mixture schedule, sampler state, shard positions, and partially packed documents. If workers prefetch examples, the checkpoint needs to identify which examples the model actually consumed.</p>
+<p>A simple resume test is to log the document IDs and target counts of the next several batches, restart at the checkpoint, and compare those records. Matching the next learning rate alone would miss a repeated shard. If the world size changes, the loader needs an explicit rule for assigning the remaining global sequence to the new workers.</p>
+<h3>What can intermediate checkpoints tell us?</h3>
+<p><a href="https://arxiv.org/abs/2304.01373">Pythia</a> released intermediate weights and tools for reconstructing the data order. This makes it possible to ask whether a change in behavior follows exposure to particular examples.</p>
+<p>One recent <a href="https://arxiv.org/abs/2611.16882">study of entity comparison</a> illustrates why I like to look at the errors themselves. In controlled 163M-model runs, the authors saw periods where answers favored the more frequent entity, then a particular position, and eventually the correct entity. Changing the statistics of the synthetic examples changed which phases occurred. Consider a flat accuracy curve in that light. A model can replace one unreliable rule with another while answering roughly the same number of questions correctly.</p>
+</section><section class="article-section" aria-labelledby="11-when-does-pre-training-become-mid-training"><p class="section-label" aria-hidden="true">11</p><h2 id="11-when-does-pre-training-become-mid-training">11. When does pre-training become mid-training?</h2>
+<p>I use <strong>mid-training</strong> here for a deliberate interval of continued base-model training that prepares a general checkpoint for particular uses, often by changing the mixture. <strong>Annealing</strong> refers to reducing the learning rate. <strong>Supervised fine-tuning (SFT)</strong> typically presents an instruction and a desired response, often scoring just the response. A worked solution might appear in all three settings.</p>
+<p>To reconstruct the transition, locate the checkpoint and write down what the sampler draws, which tokens receive loss, and how the learning rate changes on the next update.</p>
+<h3>One transition in three reports</h3>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Run</th>
+<th scope="col">What the team changed</th>
+<th scope="col">What else changed?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://arxiv.org/pdf/2505.09388#page=4">Qwen3, S1 to S2</a></td>
+<td>After over 30T general tokens, about 5T tokens with more STEM, coding, reasoning and synthetic material</td>
+<td>Sequence length stayed at 4,096. Learning-rate decay accelerated.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/pdf/2512.20848#page=9">Nemotron 3 Nano, Phase 1 to 2</a></td>
+<td>The math share went from 6.4% to 12.5% and <code>stem-sft</code> from 11.1% to 22.3%. The separate <code>code</code> share stayed at 14%.</td>
+<td>The learning rate was already declining. Sequence length stayed at 8,192.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/pdf/2512.13961#page=86">Olmo 3 Base 7B</a></td>
+<td>The 5.93T main mixture gave way to 100B tokens of Dolmino, including math, code, questions, and reasoning traces.</td>
+<td>The global token batch halved, sequence length stayed at 8,192, and the learning rate followed a new linear decay.</td>
+</tr>
+</tbody>
+</table></div>
+<p>The label <code>sft</code> in NVIDIA’s mixture describes the data. To reconstruct the training stage we still need the schedule. Qwen changed the content and accelerated learning-rate decay together. NVIDIA separated those changes by 3.5T tokens.</p>
+<p>Olmo’s <a href="https://arxiv.org/pdf/2512.13961#page=86">7B schedule</a> makes the distinction especially clear. Pre-training ended at a learning rate of 0.00003. Mid-training started at 0.0002074 with zero warmup steps and decayed linearly to zero. The team also halved the batch size. Simply extending the tail of the first learning-rate curve would give a very different run.</p>
+<h3>What fills a 100B-token mid-training run?</h3>
+<p><a href="https://arxiv.org/pdf/2512.13961#page=21">Olmo 3, Table 5</a> lists about 2.19T candidate tokens and the 99.95B selected for Dolmino. Two sources contributed exactly the same number of tokens at the precision reported. Science PDFs supplied 4.99B out of 240B available. The STEM-heavy crawl supplied 4.99B out of just 5.21B.</p>
+<p>Compare each family's share of the candidate pool with its share of the final mix. Within each family, the last column divides a source's selected tokens by its own available tokens.</p>
+<figure aria-labelledby="dm-title" class="pt-panel" id="dolmino">
+<div class="pt-head"><strong id="dm-title">Which sources gained share?</strong>
+<button hidden="" id="dm-all" type="button">Expand all</button></div>
+<div class="dm-hint">Olmo 3 · Open a family to see its sources. Both bars run from 0 to 100%.</div>
+<details open="">
+<summary><span class="dm-name">Web</span><span class="dm-bar"><span>Pool</span>
+<span class="dm-track"><i style="width:60.358%"></i></span>
+<b>60.4%</b></span><span class="dm-bar"><span>Mix</span>
+<span class="dm-track"><i style="width:27.416%"></i></span>
+<b>27.4%</b></span></summary>
+<table aria-label="Web sources in Dolmino">
+<thead><tr><th>Source</th><th>Pool (B)</th><th>Mix (B)</th><th>Mix / pool</th></tr></thead>
+<tbody><tr><th scope="row">Common Crawl (HQ)</th>
+<td>1,320</td><td>22.4</td><td>1.7%</td></tr><tr><th scope="row">STEM-Heavy Crawl</th>
+<td>5.21</td><td>4.99</td><td>95.8%</td></tr></tbody>
+</table>
+</details><details open="">
+<summary><span class="dm-name">Science PDFs</span><span class="dm-bar"><span>Pool</span>
+<span class="dm-track"><i style="width:10.931%"></i></span>
+<b>10.9%</b></span><span class="dm-bar"><span>Mix</span>
+<span class="dm-track"><i style="width:4.995%"></i></span>
+<b>5.0%</b></span></summary>
+<table aria-label="Science PDFs sources in Dolmino">
+<thead><tr><th>Source</th><th>Pool (B)</th><th>Mix (B)</th><th>Mix / pool</th></tr></thead>
+<tbody><tr><th scope="row">olmOCR (HQ)</th>
+<td>240</td><td>4.99</td><td>2.1%</td></tr></tbody>
+</table>
+</details><details>
+<summary><span class="dm-name">Math</span><span class="dm-bar"><span>Pool</span>
+<span class="dm-track"><i style="width:0.972%"></i></span>
+<b>1.0%</b></span><span class="dm-bar"><span>Mix</span>
+<span class="dm-track"><i style="width:19.207%"></i></span>
+<b>19.2%</b></span></summary>
+<table aria-label="Math sources in Dolmino">
+<thead><tr><th>Source</th><th>Pool (B)</th><th>Mix (B)</th><th>Mix / pool</th></tr></thead>
+<tbody><tr><th scope="row">Dolmino Math</th>
+<td>10.7</td><td>10.7</td><td>100.0%</td></tr><tr><th scope="row">CraneMath</th>
+<td>5.62</td><td>5.62</td><td>100.0%</td></tr><tr><th scope="row">MegaMatt</th>
+<td>3.88</td><td>1.73</td><td>44.6%</td></tr><tr><th scope="row">TinyMATH Mind</th>
+<td>0.899</td><td>0.898</td><td>99.9%</td></tr><tr><th scope="row">TinyMATH PoT</th>
+<td>0.241</td><td>0.241</td><td>100.0%</td></tr></tbody>
+</table>
+</details><details>
+<summary><span class="dm-name">Code</span><span class="dm-bar"><span>Pool</span>
+<span class="dm-track"><i style="width:1.831%"></i></span>
+<b>1.8%</b></span><span class="dm-bar"><span>Mix</span>
+<span class="dm-track"><i style="width:20.019%"></i></span>
+<b>20.0%</b></span></summary>
+<table aria-label="Code sources in Dolmino">
+<thead><tr><th>Source</th><th>Pool (B)</th><th>Mix (B)</th><th>Mix / pool</th></tr></thead>
+<tbody><tr><th scope="row">StackEdu (FIM)</th>
+<td>21.4</td><td>10</td><td>46.7%</td></tr><tr><th scope="row">CraneCode (synthetic Python)</th>
+<td>18.8</td><td>10</td><td>53.2%</td></tr></tbody>
+</table>
+</details><details>
+<summary><span class="dm-name">QA</span><span class="dm-bar"><span>Pool</span>
+<span class="dm-track"><i style="width:23.357%"></i></span>
+<b>23.4%</b></span><span class="dm-bar"><span>Mix</span>
+<span class="dm-track"><i style="width:13.913%"></i></span>
+<b>13.9%</b></span></summary>
+<table aria-label="QA sources in Dolmino">
+<thead><tr><th>Source</th><th>Pool (B)</th><th>Mix (B)</th><th>Mix / pool</th></tr></thead>
+<tbody><tr><th scope="row">Reddit to Flashcards</th>
+<td>21.6</td><td>5.9</td><td>27.3%</td></tr><tr><th scope="row">Nemotron Synth QA</th>
+<td>487</td><td>5</td><td>1.0%</td></tr><tr><th scope="row">Wiki to RCQA</th>
+<td>4.22</td><td>3</td><td>71.1%</td></tr></tbody>
+</table>
+</details><details>
+<summary><span class="dm-name">Reasoning</span><span class="dm-bar"><span>Pool</span>
+<span class="dm-track"><i style="width:1.713%"></i></span>
+<b>1.7%</b></span><span class="dm-bar"><span>Mix</span>
+<span class="dm-track"><i style="width:8.343%"></i></span>
+<b>8.3%</b></span></summary>
+<table aria-label="Reasoning sources in Dolmino">
+<thead><tr><th>Source</th><th>Pool (B)</th><th>Mix (B)</th><th>Mix / pool</th></tr></thead>
+<tbody><tr><th scope="row">General Reasoning Mix</th>
+<td>2.48</td><td>1.87</td><td>75.4%</td></tr><tr><th scope="row">QWQ Reasoning Traces</th>
+<td>4.77</td><td>1.87</td><td>39.2%</td></tr><tr><th scope="row">Llama Nemotron Reasoning Traces</th>
+<td>20.9</td><td>1.25</td><td>6.0%</td></tr><tr><th scope="row">OpenThoughts2 Reasoning Traces</th>
+<td>5.6</td><td>1.25</td><td>22.3%</td></tr><tr><th scope="row">OMR Rewrite FullThoughts</th>
+<td>0.85</td><td>0.85</td><td>100.0%</td></tr><tr><th scope="row">Code Meta-Reasoning</th>
+<td>1.27</td><td>0.459</td><td>36.1%</td></tr><tr><th scope="row">Math Meta-Reasoning</th>
+<td>1.05</td><td>0.381</td><td>36.3%</td></tr><tr><th scope="row">Gemini Reasoning Traces</th>
+<td>0.246</td><td>0.246</td><td>100.0%</td></tr><tr><th scope="row">Program-Verifiable</th>
+<td>0.438</td><td>0.159</td><td>36.3%</td></tr></tbody>
+</table>
+</details><details>
+<summary><span class="dm-name">Instructions</span><span class="dm-bar"><span>Pool</span>
+<span class="dm-track"><i style="width:0.839%"></i></span>
+<b>0.8%</b></span><span class="dm-bar"><span>Mix</span>
+<span class="dm-track"><i style="width:6.106%"></i></span>
+<b>6.1%</b></span></summary>
+<table aria-label="Instructions sources in Dolmino">
+<thead><tr><th>Source</th><th>Pool (B)</th><th>Mix (B)</th><th>Mix / pool</th></tr></thead>
+<tbody><tr><th scope="row">Dolmino 1 Flan</th>
+<td>16.8</td><td>5</td><td>29.8%</td></tr><tr><th scope="row">Tulu 3 SFT</th>
+<td>1.61</td><td>1.1</td><td>68.3%</td></tr></tbody>
+</table>
+</details>
+<figcaption>Pool shows each family’s share of available tokens. Mix shows its share of selected tokens.
+       Percentages use the sums of the displayed rows (2,195.584B and 99.904B).
+       <a href="https://arxiv.org/pdf/2512.13961#page=21">Table 5</a> rounds each row separately.
+       Code groups StackEdu and synthetic Python.</figcaption>
+</figure>
+<p>The two 4.99B contributions each account for about 5% of the run. Double the allocation to science PDFs and there are still plenty of fresh documents. Double the allocation to the STEM-heavy crawl and we need 9.98B tokens from a pool of 5.21B. Without a new crawl, that means <strong>1.92 passes</strong> on average.</p>
+<p>Code offers a different comparison. The team gave equal space to StackEdu with fill-in-the-middle and CraneCode, a synthetic Python dataset. A single “20% code” label would hide both the choice of language and the distinction between transforming an existing example and generating a new one.</p>
+<p>A team with only 1B tokens of a new source has another reason to consider a short stage. Using that material once accounts for 0.02% of a 5T-token run but 1% of a 100B-token continuation. The source gains 50 times the local weight with the same number of copies.</p>
+</section><section class="article-section" aria-labelledby="12-how-would-we-test-a-new-mid-training-mixture"><p class="section-label" aria-hidden="true">12</p><h2 id="12-how-would-we-test-a-new-mid-training-mixture">12. How would we test a new mid-training mixture?</h2>
+<p>Suppose a new set of worked math problems arrives halfway through training. The team has to decide whether to replace part of the next few billion tokens with those problems. How cheaply can we test that decision?</p>
+<p>A <strong>microanneal</strong> branches from an existing checkpoint and runs a short continuation with a decaying learning rate. Both branches should get the same token budget and schedule if we want to study the data change. The baseline must go through the cooldown too. Otherwise the comparison mixes the effect of the new data with the benefit of lowering the learning rate.</p>
+<p><a href="https://arxiv.org/pdf/2407.21783#page=6">Meta's Llama 3 team</a> took an 8B model halfway through training and annealed it to zero learning rate over 40B tokens. A candidate received 30% of this trial, or <strong>12B tokens</strong>. The usual mixture supplied the other 28B.</p>
+<p>The <a href="https://arxiv.org/pdf/2512.13961#page=22">Olmo 3 team, Section 3.5.1</a> used three comparisons to decide which sources to keep.</p>
+<ol>
+<li><strong>Screen a source.</strong> In a standard trial, train on 5B candidate tokens plus 5B web tokens. Give the control 10B web tokens. A smaller pool could get a shorter trial with 2.5B tokens on each side of the mix.</li>
+<li><strong>Combine the winners.</strong> Put promising sources into a full 100B mixture and train through the entire schedule. The team ran five major rounds of these tests, carrying strong sources forward.</li>
+<li><strong>Instruction-tune the checkpoints.</strong> Compare the resulting models on the post-training evaluations. A gain on the base model now has a second chance to affect the decision.</li>
+</ol>
+<p>The candidate gets half of a standard screening run. Its place in the final mixture depends on what else made the cut and how many fresh tokens it can supply.</p>
+<p>There is one more detail in the <a href="https://arxiv.org/pdf/2512.13961#page=86">32B training schedule</a>. The team ran the 100B mid-training recipe twice with different data orders and averaged the resulting model weights. Budgeting for the job requires 200B processed tokens. Tracing either checkpoint’s history gives a 100B continuation. A single 200B continuation would expose the second half of the data to a model already updated on the first half.</p>
+<h3>Marin 8B and the missing question formats</h3>
+<p>In <a href="https://marin.community/blog/2025/05/19/marin-8b-retro/">Marin's 8B retrospective</a>, increasing the share of ostensibly high-quality documents helped loss on related validation corpora. The team did not initially see the same benefit on general tasks. One explanation they considered was that broad web text contains formats useful for few-shot learning, such as questions with alternatives, that appear less often in academic prose.</p>
+<p>They tried adding FLAN, a collection of tasks expressed as instructions. Here is how to read the comparisons in their account.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Short continuation</th>
+<th scope="col">What the team observed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>100% original mixture</td>
+<td>Reference for the other continuations</td>
+</tr>
+<tr>
+<td>70% original, 30% candidate</td>
+<td>Better loss on related text could accompany weaker task results</td>
+</tr>
+<tr>
+<td>70% original, 30% FLAN</td>
+<td>Fell short of the reference on the task comparison</td>
+</tr>
+<tr>
+<td>70% original, 15% FLAN, 15% candidate</td>
+<td>The team favored this split within its experiment budget</td>
+</tr>
+</tbody>
+</table></div>
+<p>The team preferred the 15% FLAN, 15% candidate split. Both the subject matter and the question format changed. To isolate the effect of format, we could present the same facts as prose in one branch and as multiple-choice questions in the other.</p>
+<h3>What decides which mixture goes into the full run?</h3>
+<p>I’d compare the branches on four outcomes.</p>
+<ol>
+<li><strong>Held-out loss by source.</strong> Did the model improve on other documents about the same subject?</li>
+<li><strong>Problems with new wording and new answers.</strong> Does it still improve when templates and source families are held apart?</li>
+<li><strong>Retention.</strong> What happened to the languages and tasks that gave up training tokens?</li>
+<li><strong>Performance after a common SFT run.</strong> Does the difference persist when both checkpoints see the same instructions, targets, and training budget?</li>
+</ol>
+<p>That last comparison can change the decision. <a href="https://arxiv.org/abs/2510.14865">Liu, Neubig, and Xiong</a> compare mixtures of general and specialized material with continuations on specialized data alone. In their controlled experiments, the benefits after fine-tuning were particularly clear for math and code. Their code experiments also show an interaction between how early a source enters training and how heavily it can be weighted.</p>
+<p>A second line of work asks whether we should introduce the material much earlier. In <a href="https://arxiv.org/html/2603.16177v2">The Finetuner's Fallacy, Figures 8–9</a>, a music corpus was varied from 3M to 300M tokens. At high training budgets the smaller pools were more vulnerable to excessive repetition. The two-row calculation in <a class="step-link" href="#5-how-many-times-will-the-model-see-a-source">Section 5</a> separates a change in timing from a change in the number of passes.</p>
+</section><section class="article-section" aria-labelledby="13-reading-marin-s-runs-from-the-checkpoints"><p class="section-label" aria-hidden="true">13</p><h2 id="13-reading-marin-s-runs-from-the-checkpoints">13. Reading Marin's runs from the checkpoints</h2>
+<p>A published list of ingredients can conceal the most informative part of a run. Marin's 8B training went through a cooldown, a return to a higher learning rate, and another cooldown. The team had nearly exhausted one source, then obtained more time to train. Those changes explain some of the schedule better than a theory about which documents should come first.</p>
+<h3>The 8B trajectory</h3>
+<p>The milestones below are approximate, from the <a href="https://marin.community/blog/2025/05/19/marin-8b-retro/">8B retrospective</a>, <a href="https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp600_tootsie.py">training script</a>, and <a href="https://huggingface.co/marin-community/marin-8b-base">released checkpoints</a>.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Cumulative tokens</th>
+<th scope="col">Phase</th>
+<th scope="col">How the data changed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0–3.78T</td>
+<td>Kestrel and Ocelot</td>
+<td>92.6% DCLM Baseline, 6.1% StarCoder Data, and 1.3% ProofPile 2.</td>
+</tr>
+<tr>
+<td>3.78–4.78T</td>
+<td>Jellyfish</td>
+<td>67.8% DCLM HQ, 2.2% StarCoder, and 30% other sources, including 10.8% peS2o and 6.3% FineMath 3+ of the whole mixture.</td>
+</tr>
+<tr>
+<td>4.78–11.1T</td>
+<td>Phoenix</td>
+<td>Learning rate rose again and the web component shifted toward Nemotron-CC.</td>
+</tr>
+<tr>
+<td>11.1–12.4T</td>
+<td>Starling</td>
+<td>70% Nemotron-CC. The remaining 30% included FLAN and FineMath 3+ at about 3% each of the total.</td>
+</tr>
+<tr>
+<td>12.4–12.7T</td>
+<td>Deeper Starling</td>
+<td>Same mixture, with the learning rate held at 0.000017.</td>
+</tr>
+</tbody>
+</table></div>
+<p>One number in Starling deserves a closer look. FLAN received a <strong>10× oversampling multiplier</strong> and ended up at <strong>3% of all tokens</strong>. The script first multiplies each source’s estimated size by its multiplier, divides by the sum inside the group, and then multiplies by the group’s 30% allocation. A multiplier applies before normalization.</p>
+<p>Now follow the other 70% through the scripts. Code and proof data switch sides between the 8B and 32B recipes.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Recipe</th>
+<th scope="col">The sources that share 70%</th>
+<th scope="col">What is in the other 30%?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>8B short screening trial</td>
+<td>The pre-training mixture at the branch point</td>
+<td>In one trial, FLAN and a candidate source in equal parts</td>
+</tr>
+<tr>
+<td><a href="https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp600_tootsie.py">8B Starling</a></td>
+<td>Nemotron-CC</td>
+<td>StarCoder Data, ProofPile 2, FLAN, math, and other sources</td>
+</tr>
+<tr>
+<td><a href="https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp1529_32b_mantis_cooldown.py">32B Mantis</a></td>
+<td>Nemotron-CC <strong>plus</strong> StarCoder Data and ProofPile 2</td>
+<td>MegaMath, FineMath, FLAN, and other sources, later joined by Python data</td>
+</tr>
+</tbody>
+</table></div>
+<p>At 8B, increasing the weight of a new source within the 30% group takes tokens away from StarCoder and ProofPile 2. Mantis puts those two sources in the 70% group, so their shares stay fixed when the smaller group changes.</p>
+<h3>Why the 32B team went back to step 160,000</h3>
+<p>The first 32B cooldown, Bison, had a peculiar problem. GSM8K performance depended heavily on the prompt format. The <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs">team's investigation</a> found that a math bundle had included the test file. The preprocessing code had been corrected, but a cached copy on the cluster still contained the questions. Inspecting the current code would have missed the problem.</p>
+<p>A second anomaly appeared near step 190,000. Training loss shifted and stayed there while validation losses looked comparatively stable. The team suspected correlations in the shuffled order of examples.</p>
+<p>Select an event to inspect its training configuration. Follow both branches from the checkpoint at step 160,000.</p>
+<figure aria-labelledby="mb-title" id="marin-branches">
+<div class="mb-heading">
+<span id="mb-title">Two cooldowns from one checkpoint</span>
+<span class="mb-label">Marin 32B</span>
+</div>
+<div aria-label="Marin 32B training events" class="mb-graph" role="group">
+<button aria-pressed="true" data-mb="start" disabled="" type="button">
+<span>160k</span>Shared checkpoint
+    </button>
+<div class="mb-lanes">
+<div aria-label="Bison, first attempt" class="mb-arm" role="group">
+<button data-mb="bison" disabled="" type="button">
+<span>Bison · 160k</span>Original shuffle
+        </button>
+<button data-mb="shift" disabled="" type="button">
+<span>~190k</span>Training loss shifts
+        </button>
+<button data-mb="abandon" disabled="" type="button">
+<span>192k</span>Run set aside
+        </button>
+</div>
+<div aria-label="Mantis, second attempt" class="mb-arm" role="group">
+<button data-mb="mantis" disabled="" type="button">
+<span>Mantis · 160k</span>New shuffle and math
+        </button>
+<button data-mb="python" disabled="" type="button">
+<span>174k</span>Python data added
+        </button>
+<button data-mb="release" disabled="" type="button">
+<span>192k</span>Released base model
+        </button>
+</div>
+</div>
+</div>
+<div aria-atomic="true" class="mb-notes" id="mb-detail" role="status">
+<div id="mb-start">
+<b>Same starting weights and learning-rate schedule.</b>
+      Each attempt ran for 32,000 updates. With 8,192 sequences of 4,096 tokens per update,
+      that comes to about 1.074 trillion token positions per attempt.
+      <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs">Training record</a>
+</div>
+<div hidden="" id="mb-bison">
+<b>Bison used a linear permutation to shuffle examples.</b>
+      The mixture included 4.33% FineMath 3+, 4.33% FLAN and 1.08% from a separate
+      Dolmino math bundle. These percentages refer to the whole mixture.
+      <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs">Bison weights</a>
+</div>
+<div hidden="" id="mb-shift">
+<b>The training loss settled at a different level.</b>
+      Validation losses stayed roughly steady and the team had scheduled no mixture change.
+      The researchers suspected that the shuffle had placed related examples close together.
+      <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs">Loss curves</a>
+</div>
+<div hidden="" id="mb-abandon">
+<b>GSM8K results depended heavily on the prompt.</b>
+      The team traced test questions to a cached copy of the Dolmino math bundle.
+      For the next attempt they returned to the checkpoint at step 160,000.
+      <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs">Investigation</a>
+</div>
+<div hidden="" id="mb-mantis">
+<b>Mantis changed both the permutation and the data.</b>
+      The team switched to a Feistel shuffle and replaced the Dolmino math bundle
+      with five MegaMath subsets. Together those subsets initially accounted for about
+      12.3% of the full mixture.
+      <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs">Mantis weights</a>
+</div>
+<div hidden="" id="mb-python">
+<b>Python entered the 30% group.</b>
+      Marin added filtered Python from Common Pile’s Stack v2 EDU and rescaled the other
+      weights in that group. The 70% assigned to Nemotron-CC, StarCoder Data and ProofPile 2
+      stayed fixed.
+      <a href="https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp1529_32b_mantis_cooldown.py">Sampling code</a>
+</div>
+<div hidden="" id="mb-release">
+<b>The released model follows Mantis.</b>
+      The team reported HumanEval scores of 29.27 for Bison and 42.7 for Mantis.
+      This comparison includes the changes to shuffling, math and Python together.
+      <a href="https://huggingface.co/marin-community/marin-32b-base">Model card</a>
+</div>
+</div>
+<figcaption>
+    Steps count optimizer updates. Spacing shows the order of events within each branch.
+    <span class="mb-hint" hidden="">Select an event for its training details.</span>
+    Based on the <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs">Marin 32B retrospective</a>.
+  </figcaption>
+</figure>
+<p>Mantis returned to the same checkpoint, switched to a Feistel shuffle, replaced part of the math mixture, and added filtered Python at step 174,000. The optimizer schedule stayed fixed. The <a href="https://huggingface.co/marin-community/marin-32b-base">released 32B base model</a> comes from this second branch. The two branches compare complete recipes. Separating the shuffle effect would require another branch that changes just the permutation.</p>
+<p>For the next run, hash the cached shards and compare them with the manifest. Then read a sample <strong>through the production loader</strong> and run the overlap test again. A preprocessing fix only reaches training once the loader picks up the rebuilt artifacts.</p>
+<h3>Delphi and an unexpectedly good math loss</h3>
+<p>In <a href="https://storage.googleapis.com/marin-public/ahmad/delphi-midtraining/2026.07.01/index.html">Marin’s Delphi investigation</a>, the team tried the holdout test from <a class="step-link" href="#9-how-do-scaling-laws-guide-a-training-run">Section 9</a>. They used runs with up to 3 × 10²⁰ FLOPs of base pre-training to predict math validation loss <strong>at the end of mid-training</strong>. They kept the 10²¹ and 10²² runs out of the fit. The first forecast missed by about 3%. The next missed by nearly 19%. What made the larger model look so much better than expected?</p>
+<p>In the <code>p33m67</code>, <code>K=0.20</code>, <code>lr0.50</code> series, about 67% of the mixture was math. Each continuation used 20% as many tokens as its base run. A bigger base therefore saw more math tokens during mid-training. A separate set of comparisons held continuation length fixed at 1B, 2B, 4B, or 8B tokens.</p>
+<p>The first scan found zero exact document hashes in common. A second pass compared overlapping five-character sequences. At a Jaccard similarity of 0.75 or higher, 9,757 of 57,243 validation documents had a near match. Different windows of the same source could also end up in opposite splits. The team replayed the training stream to identify which matches the model had actually seen, then refit the forecast using the clean subset.</p>
+<p>Here are the two held-out budgets from the <a href="https://github.com/marin-community/marin/issues/6742">team’s exposure analysis</a>. Read down each pair to see how much the forecast changes when the evaluation documents change.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col" style="text-align:right">Base FLOPs</th>
+<th scope="col">Math validation set</th>
+<th scope="col" style="text-align:right">Predicted loss</th>
+<th scope="col" style="text-align:right">Measured loss</th>
+<th scope="col" style="text-align:right">Relative error</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">10²¹</td>
+<td>Original</td>
+<td style="text-align:right">0.816858</td>
+<td style="text-align:right">0.793657</td>
+<td style="text-align:right">+2.92%</td>
+</tr>
+<tr>
+<td style="text-align:right">10²¹</td>
+<td>Clean subset</td>
+<td style="text-align:right">0.958999</td>
+<td style="text-align:right">0.954208</td>
+<td style="text-align:right">+0.50%</td>
+</tr>
+<tr>
+<td style="text-align:right">10²²</td>
+<td>Original</td>
+<td style="text-align:right">0.665313</td>
+<td style="text-align:right">0.561143</td>
+<td style="text-align:right">+18.56%</td>
+</tr>
+<tr>
+<td style="text-align:right">10²²</td>
+<td>Clean subset</td>
+<td style="text-align:right">0.848331</td>
+<td style="text-align:right">0.824991</td>
+<td style="text-align:right">+2.83%</td>
+</tr>
+</tbody>
+</table></div>
+<p>At 10²² FLOPs, subtracting 0.561143 from 0.665313 gives an overshoot of 0.104170. Divide by the measured loss to get <strong>+18.56%</strong>. On the clean subset, the measured loss is higher and the forecast is much closer. The model weights are the same in both rows.</p>
+<p>There are two kinds of holdout here. Leaving the largest <strong>runs</strong> out of the fit tests extrapolation. Keeping related <strong>documents</strong> out of training tests generalization. The first check worked exactly as intended. It exposed a problem with the second.</p>
+<p>This is one reason to retain the exact sampling order. An immutable shard manifest and a reproducible sampler let the team reconstruct which documents a model encountered at each scale.</p>
+</section><section class="article-section" aria-labelledby="14-what-changes-when-the-context-gets-longer"><p class="section-label" aria-hidden="true">14</p><h2 id="14-what-changes-when-the-context-gets-longer">14. What changes when the context gets longer?</h2>
+<p>Pack 128 documents of 1,000 tokens each into one sequence and isolate attention within each document. The model processes 128,000 tokens, yet no attention head can look back even 1,000 positions. Even within a single long paper, the preceding sentence often suffices to predict the next word.</p>
+<p>For a long-context recipe I would ask three questions. How long are the training sequences? How much contiguous material does each contain? Which predictions become easier when the model can see the beginning of the document?</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Team</th>
+<th scope="col">What the public recipe tells us</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://arxiv.org/pdf/2407.21783#page=14">Llama 3 405B, Section 3.4.2</a></td>
+<td>Roughly 800B tokens across six stages from 8K to 128K. Before advancing, Meta checked recovery on short-context evaluations and retrieval of a hidden item at the new length.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/pdf/2412.19437#page=23">DeepSeek-V3, Section 4.3</a></td>
+<td>The two extension stages paired 32K with a batch of 1,920 and 128K with a batch of 480. Quadrupling length and quartering the batch kept the number of input positions per step constant.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/pdf/2512.13961#page=30">Olmo 3 7B, Section 3.6</a></td>
+<td>The 50B-token extension to 65,536 used about 34% long-context material and 66% from the shorter mid-training mix.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/pdf/2512.20848#page=9">Nemotron 3 Nano, Section 2.5</a></td>
+<td>A 121B-token extension drew 79% from the second-phase mixture, 20% from document QA, and 1% from synthetic retrieval data. Batches combined short and long sequence lengths across the run.</td>
+</tr>
+</tbody>
+</table></div>
+<p>DeepSeek held the number of input positions fixed while lengthening the sequences. Longer attention still changes the cost per step. NVIDIA’s 79/20/1 split describes data sources. The team also tried using only 512K sequences, then brought 4K sequences back into the run to recover short-context performance.</p>
+<h3>Testing whether the distant text matters</h3>
+<p>Take a paper that defines two nearly identical quantities in its introduction and compares them thirty pages later. One test asks the model to retrieve the definition. Another asks it to decide which of the two quantities appears in a reported result. A third removes the defining paragraph. If the answer is still obvious, the question tells us little about long-range use.</p>
+<p>For a language-model evaluation, score the same target near the end of a document twice, once with the full prefix and once with only the recent part. A reduction in loss identifies a position where the distant context helped prediction. The <a href="https://arxiv.org/pdf/2512.13961#page=31">Olmo 3 long-context analysis</a> uses this idea to study which text benefits from long context. A copied sentence can also benefit substantially. I would inspect a sample of high-gain positions before interpreting the gap as evidence of reasoning across sections.</p>
+<p>Finally, repeat the long-context checks after instruction tuning. <a href="https://arxiv.org/pdf/2407.21783#page=24">Meta's Llama 3 team</a> observed regressions when using only short-context SFT data. Verifying retrieval at the end of pre-training answers an earlier question than verifying it in the model users receive.</p>
+</section><section class="article-section" aria-labelledby="15-how-do-we-update-a-model-when-new-data-arrives"><p class="section-label" aria-hidden="true">15</p><h2 id="15-how-do-we-update-a-model-when-new-data-arrives">15. How do we update a model when new data arrives?</h2>
+<p>A team adapting an existing base model to engineering manuals and a team refreshing a model every month can both use <strong>continued pre-training</strong>. The second team faces an extra constraint. Next month's starting point will be the model produced this month. Over many updates, which old information should it retain?</p>
+<p>Consider a library that changes a function's default argument. Its old manual can still be the best source for explaining the function, but the example call now produces a different result. A model may need to answer both “How does the current release behave?” and “Why did this old script produce that output?” A single undated validation set cannot tell us which behavior we improved.</p>
+<h3>Replay is a decision about the evaluation date</h3>
+<p>In <a href="https://aclanthology.org/2025.acl-long.1551/">TiC-LM</a>, the authors compare continuing on new data, revisiting old data, and retraining. Their <a href="https://aclanthology.org/2025.acl-long.1551.pdf#page=37">replay analysis</a> favors more replay for the slower-changing NumPy documentation and less for the faster-changing PyTorch documentation in their evaluation.</p>
+<p>For an update to a collection of technical manuals, I’d organize the work around the documents that changed.</p>
+<ol>
+<li>Freeze the old manifest. Link revised documents to their predecessors and keep their effective dates. Classify incoming records as additions, revisions, or repeated copies.</li>
+<li>Build three evaluation slices before training. Use new questions answerable from the latest material, stable questions with unchanged answers, and version-specific questions where the two answers differ.</li>
+<li>Compare a new-data continuation with a replay mixture at the same total number of processed tokens. Record how many new tokens replay displaced. If the question is about equal exposure to new data, budget a separate comparison.</li>
+<li>Evaluate the old and new checkpoints on every slice, including a date-conditioned version of conflicting questions. Save enough state to reproduce the update that becomes the next starting point.</li>
+</ol>
+<p>In this setup, degradation on stable questions suggests forgetting. Giving the old answer to a question about the current version suggests failed updating. Those problems can look identical in an aggregate score, yet they suggest opposite changes to the replay weight.</p>
+</section><section class="article-section" aria-labelledby="16-where-should-the-next-unit-of-compute-go"><p class="section-label" aria-hidden="true">16</p><h2 id="16-where-should-the-next-unit-of-compute-go">16. Where should the next unit of compute go?</h2>
+<p>The fixed budget in <a class="step-link" href="#9-how-do-scaling-laws-guide-a-training-run">Section 9</a> covered pre-training. An actual project may also pay for a teacher to generate data, a verifier to check it, rollouts for reinforcement learning, and inference for a large number of users. I would separate three decisions before trying to put them into one calculation.</p>
+<h3>Can a different base make the same post-training more useful?</h3>
+<p>A base model might be difficult to evaluate with a chat prompt yet adapt quickly once shown the response format. Another might already recognize the format because it has seen many similar examples. To compare them, keep the post-training examples, order, objective, and budget fixed. Report both the base and the resulting model.</p>
+<p>A <a href="https://arxiv.org/html/2612.10296v1">December 2026 preprint</a> compared 1.7B models pre-trained on 300B tokens using four data sources. Adding instruction and reasoning data to pre-training improved reasoning and instruction scores under a common supervised fine-tuning and preference-training procedure in all four settings. It is evidence that the composition of pre-training can matter after post-training. To isolate <em>when</em> the material belongs, we would also need to move the same examples between stages while controlling their total exposure.</p>
+<p><a href="https://arxiv.org/pdf/2606.19348#page=24">DeepSeek-V4</a> filters mass-produced, templated pages from its web collection and deliberately adds agentic examples during mid-training. A trace that records an action, its observed result, and the next decision offers supervision that a generated page of generic advice may lack.</p>
+<h3>When should we switch from pre-training to reinforcement learning?</h3>
+<p>For a fixed model size, compare base checkpoints trained under different token budgets. For each checkpoint, spend an equal amount on SFT, then give reinforcement learning (RL) whatever remains of the total training budget. A checkpoint with less pre-training leaves more compute for RL. Looking only at improvement during RL could favor a starting model that had more room to improve.</p>
+<p><a href="https://arxiv.org/pdf/2607.16097#page=6">Shen et al., Figure 2 and Section 3.2</a> did this in a controlled chess setting. For each of four model sizes they compared 8–11 pre-training checkpoints. As the total budget grew, the strongest single-attempt results often allocated a larger fraction to RL. For some larger models, longer pre-training was more useful when the metric allowed 16 attempts.</p>
+<p>A user asking for one move cares about the first answer. A search procedure with a reliable checker may benefit from several different promising moves. Even within chess, changing which of these two outcomes we value can change when it pays to switch to RL.</p>
+<h3>How many times will the model be used?</h3>
+<p><a class="step-link" href="#9-how-do-scaling-laws-guide-a-training-run">Section 9</a> fixed the training budget and asked which model would reach the lowest loss. A serving team can fix a quality target instead and look for the cheapest way to meet it over the model’s lifetime.</p>
+<p>Imagine two models that reach the same task accuracy. The smaller one takes an extra 1,000 accelerator-hours to train and saves 0.1 accelerator-seconds per request on the same hardware. The extra 3.6 million accelerator-seconds break even at <strong>36 million requests</strong>. I’d measure that saving with the expected input lengths, output lengths, batching, and latency target.</p>
+<p><a href="https://arxiv.org/pdf/2401.00448#page=8">Sardana et al., Figure 6</a> worked through this choice for a quality target anchored to a 30B Chinchilla-style model. For 1.5 billion requests their cost model favored training 16B parameters on 3.35T tokens, roughly <strong>209 tokens per parameter</strong>, with an estimated 17% saving. They assumed 70 input and 215 output tokens per request and much lower hardware utilization for generation than for training. Paying for repeated generation changes the preferred split.</p>
+<p>The <a href="https://arxiv.org/abs/2604.01411">Train-to-Test scaling study</a> goes further by varying model size, training tokens, and the number of attempts per question. Its experiments on eight tasks favor longer training of smaller models in settings that account for repeated sampling. A common metric here is <strong>pass@k</strong>, the chance that at least one of k attempts succeeds. If the user only sees one result, the system also needs a way to recognize that successful attempt. The verifier's mistakes and cost belong in the comparison.</p>
+<p>For synthetic math, the same calculation needs the cost of generating and checking solutions, including rejected examples. Spread that cost across the training runs that reuse the resulting corpus.</p>
+<h3>A recipe you can reconstruct</h3>
+<p>If a colleague tells me that doubling the math fraction improved a model, these are the six entries I’d look for in the run log.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">Field</th>
+<th scope="col">What I would record</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Starting point</td>
+<td>Checkpoint, tokenizer, and which optimizer and loader states carry over</td>
+</tr>
+<tr>
+<td>Corpus</td>
+<td>Versioned pools, usable tokens, source families, rejected examples, and evaluation exclusions</td>
+</tr>
+<tr>
+<td>Schedule</td>
+<td>Token budget, weights, expected passes, displaced sources, learning rate, and sequence length at each transition</td>
+</tr>
+<tr>
+<td>Realized batches</td>
+<td>Tokens actually consumed, valid targets, repetition by source, and any changes after a restart</td>
+</tr>
+<tr>
+<td>Comparison</td>
+<td>Same-budget baseline, fixed validation slices, unseen tasks, retention checks, and the common post-training recipe</td>
+</tr>
+<tr>
+<td>Cost</td>
+<td>Data generation, screening runs, training, verification, and expected inference workload</td>
+</tr>
+</tbody>
+</table></div>
+<p>Back to NVIDIA’s last 1.5T tokens. By the time the math share rose from 6.4% to 12.5%, the model had seen 89% of its <code>math</code> tokens. Did concentrating the remaining 11% at the end help?</p>
+<p>I’d start two continuations from the 23.5T checkpoint and give each 1.5T tokens under the same learning-rate schedule. One would keep the original mixture. The other would follow NVIDIA’s second phase. I’d test both on fresh math problems and on tasks drawn from the sources that lost training weight. That would measure the effect of switching the whole recipe. To test timing alone, I’d go back to the two schedules from <a class="step-link" href="#5-how-many-times-will-the-model-see-a-source">Section 5</a> and hold each source’s total token count fixed.</p>
+</section><section class="article-section" aria-labelledby="an-annotated-reading-path"><p class="section-label" aria-hidden="true">17</p><h2 id="an-annotated-reading-path">An annotated reading path</h2>
+<ul>
+<li><strong>To build the corpus</strong>, start with <a href="https://arxiv.org/abs/2406.17557">FineWeb</a> for the sequence of web-processing decisions and <a href="https://arxiv.org/abs/2506.20920">FineWeb2</a> for what changes across languages. Read <a href="https://aclanthology.org/2025.acl-long.123/">Nemotron-CC</a> for a concrete link between classifier scores and continued-training trials.</li>
+<li><strong>To choose a mixture</strong>, compare <a href="https://arxiv.org/abs/2305.10429">DoReMi</a> with <a href="https://arxiv.org/abs/2407.01492">RegMix</a>. Then read <a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">Marin's account</a> with one question in mind. Will a small run repeat each source as often as the large run?</li>
+<li><strong>To plan a scaling study</strong>, read <a href="https://arxiv.org/pdf/2203.15556#page=6">Chinchilla, Figure 3 and Table 2</a> alongside <a href="https://arxiv.org/pdf/2407.21783#page=8">Llama 3, Figures 2–4</a>. Follow one budget to its lowest measured loss, then separate the predicted token count from the forecast of downstream accuracy.</li>
+<li><strong>To read an industrial recipe</strong>, put <a href="https://arxiv.org/pdf/2407.21783#page=5">Llama 3, Section 3</a>, <a href="https://arxiv.org/pdf/2505.09388#page=4">Qwen3, Section 3</a>, and <a href="https://arxiv.org/pdf/2512.20848#page=9">Nemotron 3 Nano, Figure 3</a> side by side. Try to reconstruct the cumulative tokens per source and mark every quantity the reports leave unspecified.</li>
+<li><strong>To follow a decision through training</strong>, read the <a href="https://marin.community/blog/2025/05/19/marin-8b-retro/">Marin 8B trial history</a> before the <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/">32B restart</a>. Finish with the <a href="https://storage.googleapis.com/marin-public/ahmad/delphi-midtraining/2026.07.01/index.html">Delphi analysis</a> for a case where changing the validation set changed the apparent scaling result.</li>
+<li><strong>To implement the examples</strong>, save <a download="pretraining_recipe.py" href="./pretraining_recipe.py">the companion script</a> and run <code>python pretraining_recipe.py</code> with Python 3.9 or later. It uses the standard library. Try setting both math shares to 8%, change the two document-boundary switches separately, and reproduce the compute and extrapolation examples in <a class="step-link" href="#9-how-do-scaling-laws-guide-a-training-run">Section 9</a>.</li>
+</ul>
+</section></article></main>
+{% endraw %}{% include article-footer.html resource="./pre_training_notes_en.md.txt" label="Markdown source" %}{% raw %}
+<script src="./pre-training.js"></script>
+</body>
+</html>
+{% endraw %}

@@ -1,0 +1,699 @@
+# LLM Pre-training: From Data Curation to Mid-Training and Beyond
+
+2026-11-22 · Updated 2026-12-12 · [Interactive article](https://twist-shan.github.io/posts/2026/11/pre-training/)
+
+NVIDIA nearly doubled the sampling weight of math in the last phase of Nemotron 3 Nano’s main training run. By then, the model had already seen **89%** of the tokens labeled `math`. How can both be true?
+
+[Companion Python](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_recipe.py)
+
+> Sections 1–7 follow the data from raw pages to the sampler. Sections 8–10 trace a batch through an update, use scaling laws to plan a run, and diagnose changes in loss. Sections 11–16 look at what teams change after the first few trillion tokens, with Marin’s training logs as a running example.
+
+## Four ideas to remember
+
+1. **Follow the denominator.** Code can account for half the documents in a batch and only a tenth of the prediction targets.
+2. **Deduplicate before choosing what to repeat.** Ten web mirrors of a page and ten scheduled passes over it have different origins. The training loop sees ten copies either way.
+3. **Mark two dates on the training curve.** When did the learning rate start to fall? When did the data mixture change?
+4. **Compare checkpoints twice.** Measure the effect of a new mixture on the base model, then check how much of it survives the same post-training recipe.
+
+## 1. What does a training recipe count?
+
+[NVIDIA’s training schedule](https://arxiv.org/pdf/2512.20848#page=8) gives us two milestones. Learning-rate decay began roughly 20 trillion tokens into a 25T-token run. The training mixture changed at 23.5T, leaving a 3.5T-token interval in which the learning rate fell while the mixture stayed fixed.
+
+
+
+| Main run | Tokens in phase | Share labeled `math` | Implied math tokens |
+| --- | ---: | ---: | ---: |
+| First 94% | 23.5T | 6.4% | 1,504B |
+| Last 6% | 1.5T | 12.5% | 187.5B |
+
+Of the 1,691.5B tokens labeled `math`, **1,504B / 1,691.5B ≈ 88.9%** came from phase one. The higher weight in phase two concentrates the remaining 11.1% into just 6% of the run. Section 12 looks at how to test whether that concentration helps.
+
+Now compare `math` with `stem-sft`. Both shares nearly double, but the latter starts from a much larger base. The `code` share stays at 14% in both phases, while `code-sft` rises from 3.3% to 6.7%. Combining the two would hide which kind of practice increased.
+
+[All 15 source weights and token counts](https://twist-shan.github.io/posts/2026/11/pre-training/#nano-ledger)
+
+### From documents to prediction targets
+
+Consider a batch with a web article that contributes 900 valid next-token targets and a code example that contributes 100. The sampler has drawn one document of each type. If we average the negative log probability of the correct next token over all valid positions, code gets 10% of the weight. If we average within each document first and give the two means equal weight, code gets 50%.
+
+Suppose the article has a mean loss of 2 and the code a mean loss of 4. The two averages are **0.9 × 2 + 0.1 × 4 = 2.2** and **0.5 × 2 + 0.5 × 4 = 3.0**. Every prediction stayed the same. Only the reduction changed. The size of a parameter update also depends on the gradients and optimizer.
+
+For ordinary next-token training, the model receives the observed prefix at each position and predicts the following token. The target already occurs in the text. This is what makes the objective self-supervised. With natural logarithms, exponentiating the mean cross-entropy gives perplexity. I compare it on the same evaluation text with the same tokenizer, context policy, and target mask. The [Tokenization notes](https://twist-shan.github.io/posts/2026/07/tokenization/#9-is-stronger-compression-always-better) discuss what to do when the unit of prediction changes.
+
+## 2. What survives extraction?
+
+Imagine a calculus handout available as a PDF, an HTML page, and a repost on a homework forum. The PDF contains two columns. The web version renders equations as images. The repost quotes only the final answer. A language classifier might confidently call all three English. Whether any of them teaches the relationship between the question and the answer depends on the extractor.
+
+Follow one sentence through the pipeline. The extractor skips an equation stored as an image. The cleanup pass removes the fragment left behind.
+
+| Original handout | Extracted text | Cleaned text |
+| --- | --- | --- |
+| For **x ≠ 0**, divide both sides by x. | For **[missing]**, divide both sides by x. | Divide both sides by x. |
+
+The gap is easy to spot in the middle version. After cleanup, the sentence reads perfectly and the condition is gone. A classifier that rewards fluency could prefer it. I’d keep all three versions for a sample of pages so the team can trace the error back to extraction.
+
+### Different formats deserve different checks
+
+| Source | Failure to look for | A useful inspection |
+| --- | --- | --- |
+| Web pages | Navigation or related links inserted into the article | Compare article boundaries across pages from one site |
+| Papers and books | Interleaved columns, detached captions, lost formulas | Read a page across a column break and a page break |
+| Code and tutorials | Missing indentation or examples separated from their explanation | Parse complete snippets and inspect surrounding prose |
+| Forums | An answer retained after its question was removed | Reconstruct the thread and check reply order |
+| Multilingual pages | A dominant page language hides a useful minority-language section | Compare page labels with labels on paragraphs |
+
+[Qwen3](https://arxiv.org/pdf/2505.09388#page=4) used Qwen2.5-VL to read PDF-like material and Qwen2.5 to refine the text. For pages containing code, [NVIDIA](https://arxiv.org/pdf/2512.20848#page=4) rendered HTML with Lynx to preserve indentation before further cleanup. The reason becomes obvious if we move a single line in a Python function.
+
+```python
+def first_positive(values):
+    for x in values:
+        if x > 0:
+            return x
+    return None
+
+assert first_positive([-2, 4]) == 4
+```
+
+Indent `return None` one level further and the function will stop at −2. Both versions parse. The input `[-2, 4]` exposes the difference. NVIDIA’s separate Python rewriting pipeline includes syntax checks and Pylint. A small behavioral test catches a different class of errors.
+
+The same PDF may return as a cleaner webpage or a generated question. Give each version its own ID and retain the link to the original. Here is a minimal record for the handout.
+
+```json
+{
+  "id": "lecture-07/html/paragraph-19",
+  "source_group": "lecture-07",
+  "snapshot": "v3",
+  "transform": "html-math-preserving-v2",
+  "language": "en",
+  "topic": "calculus",
+  "split": "train"
+}
+```
+
+In production, add a content hash, source and permission records, privacy filters, and the versions of the scorers. Store the family ID before generating new questions so every derivative can inherit the same split.
+
+## 3. What does a quality score learn?
+
+A useful first pass removes empty extractions, broken encodings, and repeated page furniture. The more interesting decisions start with text that someone might reasonably want to read. Should a Stack Exchange answer with equations and abbreviations rank below a polished essay? What would happen to a useful bilingual glossary if every short line looked like a fragment?
+
+The [Llama 3 report, Section 3.1](https://arxiv.org/pdf/2407.21783#page=5) describes dedicated extraction and filtering for code and mathematical reasoning. The team also used language-specific rules for multilingual data. [FineWeb2](https://arxiv.org/html/2506.20920v1) gives a particularly concrete reason. A repetition test over space-separated words behaves very differently on Chinese text. A preprocessing detail can become a language preference before anyone sets a multilingual sampling weight.
+
+### Choosing the positive examples
+
+A fastText classifier can learn to distinguish desirable examples from random webpages. Which examples should count as desirable? In [DataComp-LM, Table 5](https://arxiv.org/html/2406.11794v4), the authors varied the positive set while keeping the filtering threshold at 10%. Three rows from their 7B-1x comparison tell a useful story.
+
+| Positive examples | Core score | MMLU |
+| --- | ---: | ---: |
+| Wikipedia | 35.7 | 27.0 |
+| Wikipedia, OpenWebText2, and books | 37.5 | 24.4 |
+| OpenHermes 2.5 and ELI5 | 41.0 | 29.2 |
+
+Adding web pages and books to the Wikipedia positives raises Core by 1.8 points and lowers MMLU by 2.6. The OpenHermes and ELI5 combination leads on both. For a multilingual coding assistant, I’d also score debugging tasks in each target language and inspect the rejected pages. Short error messages and bilingual answers can look like poor prose.
+
+### Testing a filter by continuing training
+
+In the original [Nemotron-CC pipeline](https://aclanthology.org/2025.acl-long.123.pdf#page=4), each of three classifiers ranked the documents into 20 bands. The team took the highest of the three ranks. A page ranked 4, 7, and 18 therefore entered band 18. Keeping the maximum gave a specialist classifier a chance to rescue material the other two ranked low.
+
+The team then started from an 8B checkpoint and spent 50B tokens testing each band. With 66% of the weight on a common mixture and 34% on the candidate, **33B tokens stayed on the base recipe and 17B came from the candidate**. Downstream scores guided the grouping of those 20 bands into five quality levels.
+
+A different decision arises when the pool is small. In [A Bitter Lesson for Data Filtering, Figure 1](https://arxiv.org/html/2605.19407v1), the authors studied a 670M-token sample of web text. After sufficiently many passes, larger models in that comparison achieved lower mean validation loss on the full pool than on any of five filtered subsets. Their evaluation averaged losses on three corpora. The authors also show that the crossover changes with pool size.
+
+Filtering out half the tokens doubles the average number of passes needed to fill a fixed budget. I’d keep the quality scores with the documents. Then a longer run can draw on material that a shorter run could afford to skip.
+
+## 4. Which copies should we remove?
+
+The handout now appears in two web crawls, a PDF collection, a forum, and a set of synthetic questions. If we independently delete duplicate documents within each collection, five versions can survive. A random split of the combined corpus might then put the exercise in validation and its worked answer in training.
+
+Each decision involves a different comparison.
+
+| Operation | What gets compared? | Decision |
+| --- | --- | --- |
+| Corpus deduplication | Training candidates against one another | Which copies to keep and how to record multiplicity |
+| Split construction | Documents, repositories, or source families | Which related items must stay on the same side of a split |
+| Evaluation decontamination | Training candidates against protected evaluations | Which overlaps to exclude, investigate, or disclose |
+
+### A concrete pipeline from Marin
+
+[Marin's September 2026 account of Datakit](https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/) describes a global pass over its sources. First it hashes normalized documents. A changed header can defeat an exact hash, so it also forms overlapping sequences of five words. MinHash gives a compact summary of these sets. Locality-sensitive hashing helps retrieve likely neighbors so the expensive comparison can be restricted to a much smaller number of pairs.
+
+Consider two pages containing the same tutorial and a different copyright year. Nearly all their five-word sequences match. This is a useful candidate pair. Now consider two tool-use examples with the same template and different arguments. Collapsing them could remove the very variation the model needs. Marin reports this kind of false positive and applies additional checks after candidate retrieval.
+
+For evaluation overlap, Marin used a separate rule. Slide a 13-word window through a paragraph and count how many eligible windows also occur in protected material. If at least half the occurrences match in any paragraph, flag the document. A copied question inside a long page can trigger the rule even though most of the page is unrelated.
+
+Try changing a single word near the middle of the question, then one near the beginning. Count how many overlapping windows include the edited word.
+
+[Inspect the six overlapping windows](https://twist-shan.github.io/posts/2026/11/pre-training/#overlap-lab)
+
+In the [November Mochi checkpoint release](https://marin.community/blog/2026/11/17/marin-mochi-pretraining-checkpoints/), the team reported benchmark leakage that the original checks had missed. The version of the corpus matters here. A scan run before a new batch of synthetic material arrives says little about the overlap in that batch. Section 13 follows a case where even the on-disk cache changed the answer.
+
+### What information should survive deduplication?
+
+Suppose an answer occurs in 200 independent discussions while another appears in 200 copies of the same mirror. Discarding 199 copies of each still leaves us with different evidence about how widely the material was used. Keeping the source list and cluster size lets us revisit that decision.
+
+[FineWeb2, Section 4.5](https://arxiv.org/html/2506.20920v1) uses rejection rates at different duplicate-cluster sizes to guide resampling. In French, documents that appeared once and documents with very many copies both had relatively high rejection rates. Other languages had different curves. Keeping one representative of a cluster preserves the choice of how much weight to give it later.
+
+## 5. How many times will the model see a source?
+
+The [Olmo 3 report, Table 4](https://arxiv.org/pdf/2512.13961#page=14) puts the available pool next to the mixture prepared for the main run. Reading across each row reveals which sources the team planned to revisit.
+
+| Source | Available tokens | Tokens in the 5.93T mix | Mix divided by pool |
+| --- | ---: | ---: | ---: |
+| Common Crawl | 8.14T | 4.51T | 0.55× |
+| Scientific PDFs | 972B | 805B | 0.83× |
+| Stack-Edu | 137B | 409B | 2.99× |
+| arXiv with LaTeX | 21.4B | 50.8B | 2.37× |
+| FineMath 3+ | 34.1B | 152B | 4.46× |
+| Wikipedia and Wikibooks | 3.69B | 2.51B | 0.68× |
+
+The [7B run](https://arxiv.org/pdf/2512.13961#page=86) used the 5.93T budget. The 32B main run stopped at 5.5T. The last column divides the planned token count by the available count. For Common Crawl, the 0.55× average can include pages sampled several times alongside pages never drawn at all.
+
+For one source, multiply each stage's token budget by its token share, add the results, and divide by the available tokens in that source. Keep the tokenizer and pool definition fixed. If the team replaces the underlying corpus halfway through, do the accounting by version and check what the two versions share.
+
+### What if we save the best material for the end?
+
+Here is a teaching example with a billion web tokens and 20 million math tokens. We can afford to process a billion tokens in total. Compare two plans.
+
+| Plan | First 800M | Last 200M | Total math | Average math passes |
+| --- | ---: | ---: | ---: | ---: |
+| Constant 8% | 64M | 16M | 80M | 4× |
+| 5% then 20% | 40M | 40M | 80M | 4× |
+
+Both plans use 920M web tokens. Moving **24M math tokens** from the first stage to the second changes the timing while preserving four passes over math. A fair test of timing needs this second calculation. Raising the late share alone would give the model more math in total.
+
+Set both sliders to 8% to recover the first row. Next, try 0% and 40%. Where do the same 80M math tokens fall now?
+
+[Try the two-stage mixture calculator](https://twist-shan.github.io/posts/2026/11/pre-training/#mixture-lab)
+
+The [companion script](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_recipe.py) expresses the same plan in a few lines. Counts below use millions of tokens throughout.
+
+```python
+from pretraining_recipe import plan_mixture
+
+pools = {"web": 1000, "math": 20}
+stages = [
+    (800, {"web": 0.95, "math": 0.05}),
+    (200, {"web": 0.80, "math": 0.20}),
+]
+amounts, total, passes = plan_mixture(pools, stages)
+assert total == {"web": 920, "math": 80}
+assert passes["math"] == 4
+```
+
+How many passes are too many? [Muennighoff et al.](https://arxiv.org/abs/2305.16264) found little loss penalty for up to about four passes in their data-constrained experiments. A [2026 study by Sedova et al.](https://arxiv.org/html/2605.12715v2) asks a different question. If a scarce target language is embedded in a much larger stream of general text, how often can we reuse the target material? In some of their mixtures the target data supported 15–20 passes. They monitor held-out target loss, which can eventually rise even as training continues.
+
+For a bilingual run, plot each language’s validation loss against the number of tokens consumed in that language. An average dominated by English can hide the point where the smaller corpus begins to overfit.
+
+## 6. How do teams choose the weights?
+
+A reasonable first baseline samples each source in proportion to its usable token count. It is easy to reproduce and gives every source the same average number of passes. Its weakness becomes obvious when we try to increase the share of math. A collection called “web” already contains math. Some technical papers in an academic collection contain none.
+
+### Three ways to organize the same problem
+
+**Meta starts with categories and small runs.** [Llama 3, Section 3.1.2](https://arxiv.org/pdf/2407.21783#page=6) reports roughly 50% general knowledge, 25% math and reasoning, 17% code, and 8% multilingual tokens. The team classified web content, tested mixtures on smaller models, and evaluated a candidate at larger scale. A Spanish programming tutorial could plausibly fit three of those labels. Which category gets the tokens depends on the assignment policy.
+
+**Qwen adds labels at the document level.** The [Qwen3 team](https://arxiv.org/pdf/2505.09388#page=4) annotated over 30T tokens along dimensions including field and educational value. Small-model comparisons informed which individual examples to select. This gives a team the option to upweight educational mathematics inside a broad web collection without increasing the weight of every other page in it.
+
+**Marin makes the repetition rate part of the small-scale test.** In its [2026 mixture pipeline](https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/), Marin grouped text into 40 topics and five quality bands. Each of the 200 combinations could receive its own weight. The team used 872 small-model runs to fit a regression from mixture weights to evaluation results, then compared promising mixtures against proportional sampling at larger scales.
+
+Here is the detail I find most useful. Imagine testing the four-pass math recipe on a tenth of the training budget. The small model gets 8M math tokens. With access to the full 20M pool, it could finish without encountering a single repeat. Marin shrinks the candidate pools along with the budget.
+
+| Run | Total budget | Math at 8% | Math pool | Average passes |
+| --- | ---: | ---: | ---: | ---: |
+| Intended run | 1,000M | 80M | 20M | 4.0× |
+| Small run, full pool | 100M | 8M | 20M | 0.4× |
+| Small run, scaled pool | 100M | 8M | 2M | 4.0× |
+
+The last row reproduces the repetition pressure of the intended run. These numbers extend the Section 5 example. Marin’s [actual experiments](https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/) also test whether the selected mixture beats proportional sampling as model size increases.
+
+### A short guide to selection methods
+
+The choice of method depends on the information available before a run.
+
+| What do we have? | What could we try? | Where can it go wrong? |
+| --- | --- | --- |
+| A sample of text we want the model to handle | [Importance resampling (DSIR)](https://arxiv.org/abs/2302.03169) favors documents whose word patterns are relatively common in the target sample. | A narrow sample can reward the style of a benchmark. |
+| A reference model and losses by domain | [DoReMi](https://arxiv.org/abs/2305.10429) uses a robust optimization objective to put more weight on domains where a proxy model has high excess loss relative to the reference. | The reference and domain boundaries help determine which gaps look large. |
+| A budget for many small runs | [RegMix](https://arxiv.org/abs/2407.01492) fits a predictor of performance on mixtures and searches the fitted model. | A ranking can change with model size, repetition, or the evaluation suite. |
+| A small, specific validation task | [Influence functions](https://arxiv.org/abs/1703.04730) estimate how upweighting an example might affect a prediction. [LESS](https://arxiv.org/abs/2402.04333) uses related gradient information for instruction data selection. | Gradients change with the checkpoint. Evidence from targeted instruction tuning has limited reach for a web-scale pre-training run. |
+
+Suppose code occupies 10% of the original tokens and we sample it at 20%. To estimate the original average, give sampled code tokens a weight of 0.10 / 0.20 = 0.5 and web tokens a weight of 0.90 / 0.80 = 1.125. For a coding model, the extra emphasis on code might be exactly what we want. Equal token weights then preserve the new 20% target.
+
+An extra percentage point of math must come from somewhere. Replacing boilerplate with math and replacing bilingual tutorials with math answer different questions. I’d record the displaced source beside every proposed increase.
+
+## 7. When is rewriting better than rereading?
+
+Return to the lecture handout. We could repeat it, turn each section into a question and answer, generate exercises with different numbers, or ask a model to write a new textbook from a topic list. Each option creates more tokens. Only some supply a new problem, and the answers need different checks.
+
+For a rewrite, we can compare the conditions and conclusions against the original. For a generated arithmetic exercise, we can recompute the answer. For code, we can run tests and inspect failures. A generated explanation can still contain a wrong intermediate step even if its final answer passes. I would record which check each example actually passed.
+
+### Two useful controls from Nemotron-CC
+
+The [original Nemotron-CC study, Table 10](https://aclanthology.org/2025.acl-long.123.pdf#page=8) compared four 8B models trained on 1T tokens each. The first pair asks what to do with a weak page. The second asks what to do on the fifth encounter with a strong one.
+
+| Comparison within a pair | CommonsenseQA | HellaSwag | MMLU |
+| --- | ---: | ---: | ---: |
+| Blend including lower-ranked original pages | 36.9 | 75.2 | 48.2 |
+| Rewrite the lower-ranked pages | 41.6 | 75.0 | 47.1 |
+| Higher-ranked material repeated eight times | 47.3 | 74.8 | 53.4 |
+| Replace four of those passes with synthetic variants | 47.9 | 74.5 | 53.6 |
+
+Rewriting the lower-ranked pages raises CommonsenseQA by 4.7 points and lowers MMLU by 1.1. Replacing four repeats of the higher-ranked pages moves the same scores by +0.6 and +0.2. If a team has already exhausted its supply of new documents, the second pair is the more useful comparison. The cost of generating those variants belongs beside the gain.
+
+By [Nemotron 3 Nano, Section 2.2.3](https://arxiv.org/pdf/2512.20848#page=5), the team was using Nemotron-CC-v2.1. It extended rewriting to medium-high quality pages from 110 crawl snapshots. Five prompts and Qwen3-30B-A3B produced **2.1T new tokens** for the pool. The opening recipe shows how the sampler used this kind of material. The two named synthetic crawl categories together account for 32.1% of phase one and 25.4% of phase two.
+
+### What does synthetic data add?
+
+The [FinePhrase preprint, Section 5.1](https://arxiv.org/html/2604.13977v1) compared formats including tables, tutorials, and question sets. In its 1.2B-model, 21B-token English experiments, structured rewrites helped on several reading and knowledge tasks while the DCLM baseline retained advantages on HellaSwag and PIQA. [Kang et al.](https://aclanthology.org/2025.emnlp-main.544/) also study how the answer depends on keeping original material alongside rewrites.
+
+Repeated generation raises a different question. If each generation learns from material written by its predecessors, what happens to rare examples? In [Kazdan et al.](https://proceedings.mlr.press/v267/kazdan25a.html), replacing the entire dataset with each new generation led to collapse, while accumulating generated material alongside the original data kept losses stable in the setups studied, including language-model fine-tuning.
+
+For the handout, keep the original, assign every derivative to the same split, and count distinct source documents behind the generated questions. A million questions from ten lectures may cover those lectures thoroughly and still leave most of the course untouched.
+
+## 8. What reaches the loss after packing?
+
+By now the corpus has a split, a set of sampling weights, and perhaps several versions of each document. The training loop still needs a rectangular batch. A common way to avoid wasting positions on padding is to pack multiple documents into one sequence.
+
+Take two tiny documents, `Snow melts` and `Birds fly`. Treat each word as one token and append an end-of-sequence marker to each document. With no beginning-of-document marker, we have six tokens and five input–target pairs.
+
+| Position | Input | Target | Visible positions if isolated | Score within documents? |
+| ---: | --- | --- | --- | --- |
+| 0 | Snow | melts | 0 | Yes |
+| 1 | melts | `<eos>` | 0, 1 | Yes |
+| 2 | `<eos>` | Birds | 0, 1, 2 | No |
+| 3 | Birds | fly | 3 | Yes |
+| 4 | fly | `<eos>` | 3, 4 | Yes |
+
+There are two independent decisions here. At position 3, **the attention mask** determines whether the representation of `Birds` can use `Snow melts`. At position 2, **the loss mask** determines whether the model is asked to predict `Birds` from the end of the previous document.
+
+In the diagram, select `<eos>` at position 2 and toggle the boundary loss. Then select `Birds` and toggle attention across documents. A pipeline that puts a separate beginning token before `Birds` can use that new position to teach the first word.
+
+[Inspect the attention and loss masks](https://twist-shan.github.io/posts/2026/11/pre-training/#packing-lab)
+
+[DeepSeek-V3](https://arxiv.org/pdf/2412.19437#page=22) packed documents and allowed attention across samples. [DeepSeek-V4](https://arxiv.org/pdf/2606.19348#page=24) kept document packing and turned on sample-level attention masking. In the diagram, that changes what position 3 sees. Position 2’s loss is a separate configuration choice.
+
+DeepSeek-V3 also applies fill-in-the-middle at a rate of 0.1 before packing. Take `a = price * count` and hide the middle `price`. The training order becomes prefix `a =`, suffix `* count`, then `price`, with special tokens separating the pieces. Predicting the missing word now uses both sides of the original expression. The 0.1 controls how often this transformation is applied to documents.
+
+### A small implementation check
+
+```python
+from pretraining_recipe import packed_rows
+
+docs = [["Snow", "melts"], ["Birds", "fly"]]
+rows = packed_rows(docs, isolate=True, mask_boundary=True)
+assert rows[1].score and rows[1].target == "<eos>"
+assert not rows[2].score
+assert rows[3].visible == (3,)
+assert sum(row.score for row in rows) == 4
+```
+
+This code lists the visible positions so we can inspect them. A large training job can communicate document boundaries to a compatible attention implementation without materializing a list of visible indices at every position.
+
+For the training loop, a particularly useful test comes from Section 1. Split the same batch into two microbatches, one with 900 targets and one with 100. With randomness disabled, accumulating their loss sums and dividing by 1,000 should reproduce the per-token gradient of the combined batch up to numerical precision. Averaging their means would give the short example five times its intended weight.
+
+In a distributed implementation, count valid targets over the entire update and account for whether the collective sums or averages gradients. A worker whose local batch has zero valid targets must still participate in the collective. A globally empty update needs explicit handling before division. The [optimizer notes, Section 7](https://twist-shan.github.io/posts/2026/08/optimizer/#7-the-schedule-clipping-and-precision-are-part-of-the-training-algorithm) cover the order of accumulation, clipping, and stepping.
+
+## 9. How do scaling laws guide a training run?
+
+Suppose we have **4.8 × 10²⁰ FLOPs** for one dense model. We can train 1B parameters on 80B tokens, 2B on 40B, or 4B on 20B. Which run would you launch? All three fit the budget. Only one of them gives the model eight passes over our math collection.
+
+### Which runs can we afford?
+
+Let **N** count non-embedding parameters and **D** count tokens processed, including repeats. For a first estimate, [Kaplan et al., Section 2.1](https://arxiv.org/pdf/2001.08361#page=7) count about two operations per weight per token in the forward pass and twice that work in the backward pass. This gives **C ≈ 6ND** training FLOPs. At fixed C, doubling N halves the number of tokens we can process. For a long context, I’d price attention separately and measure the actual step time.
+
+Give math 10% of the mixture and assume we have 1B distinct math tokens. The other 90% comes from a large web pool.
+
+| Parameters | Processed tokens | Tokens per parameter | Math tokens | Average math passes |
+| ---: | ---: | ---: | ---: | ---: |
+| 1B | 80B | 80 | 8B | 8× |
+| 2B | 40B | 20 | 4B | 4× |
+| 4B | 20B | 5 | 2B | 2× |
+
+The 2B row is easy to check. Divide 4.8 × 10²⁰ by 6 × 2 billion to get 40B tokens. Of those, 4B go to math. If validation loss in that domain starts climbing after four passes, the 1B run will spend half its budget beyond that point. Changing model size has changed the data experiment. To pick a winner we need to know how well each model uses those tokens.
+
+### How do we find the best split?
+
+An **IsoFLOP** curve compares runs with the same total training compute. Train several sizes, give each its corresponding token budget, and score the final checkpoints on the same validation set. At the short end, a large model gets little practice. At the long end, a small model can run out of capacity. The lowest part of the curve tells us which trade-offs worked for this recipe.
+
+[Meta’s Llama 3 team](https://arxiv.org/pdf/2407.21783#page=7) did this at ten budgets from 6 × 10¹⁸ to 10²² FLOPs. Across all the sweeps, models ranged from 40M to 16B parameters. The team used a subset of sizes at each budget, kept the batch size fixed within that budget, and adjusted the peak learning rate with model size.
+
+Start at 10²¹ FLOPs and zoom in. The runs at about **49.2B and 64.4B tokens** reach validation losses of 0.7364 and 0.7363. That is 31% more tokens for a loss difference of about 0.0001. Both cost the same because the longer run trains a smaller model. Zoom out and change the budget to see how the low point moves.
+
+[Compare all ten budgets](https://twist-shan.github.io/posts/2026/11/pre-training/#scaling-lab) · [Measurements from Figure 2](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_llama3.csv)
+
+The best **observed** loss in that sweep came at about 64.4B tokens. Meta fit a quadratic to all twelve measurements. Its **estimated** minimum lands at about 54.6B tokens, between runs. If the best dot sits at the very edge of a sweep, I’d run one more size on that side before fitting.
+
+[Czech et al.](https://arxiv.org/abs/2603.22339) show how fitting a symmetric parabola to an asymmetric loss curve can move the estimated optimum, even with noise-free observations. One quick check is to fit again without the two outermost points. If the recommended model size moves substantially, spend the next trial closer to the apparent minimum.
+
+### Where did 20 tokens per parameter come from?
+
+Once we have a preferred split at each budget, we can ask how fast the two quantities grow. A **power law** says that multiplying compute by the same factor each time multiplies the preferred parameter count and token count by roughly fixed factors. On a plot with both axes logarithmic, that gives a straight line. Its slope is the exponent.
+
+The last two columns below translate the [exponents in Chinchilla, Table 2](https://arxiv.org/pdf/2203.15556#page=8) into a concrete decision. What happens when we get four times the compute?
+
+| Estimate | Parameter exponent | Token exponent | Model size at 4× compute | Tokens at 4× compute |
+| --- | ---: | ---: | ---: | ---: |
+| [Kaplan et al.](https://arxiv.org/pdf/2001.08361#page=20) | 0.73 | 0.27 | 2.75× | 1.45× |
+| Chinchilla · best points across training curves | 0.50 | 0.50 | 2.00× | 2.00× |
+| Chinchilla · IsoFLOP sweeps | 0.49 | 0.51 | 1.97× | 2.03× |
+| Chinchilla · joint fit of loss to size and tokens | 0.46 | 0.54 | 1.89× | 2.11× |
+
+For example, four raised to 0.5 is two. Starting at 2B parameters and 40B tokens, the square-root rule takes us to **4B parameters and 80B tokens**. The ratio stays at 20. Starting at 2B and 60B would preserve a ratio of 30 just as well. The slope tells us how to grow. We still need a starting point.
+
+[Hoffmann et al., Table 3](https://arxiv.org/pdf/2203.15556#page=8) give that starting point for their recipe. One fit projected 20.2B tokens for 1B parameters and 205.1B for 10B. The [70B Chinchilla run](https://arxiv.org/pdf/2203.15556#page=3) used 1.4T tokens. That last division gives **20 tokens per parameter**. For our 4.8 × 10²⁰ FLOP example, I’d center the sweep on the 2B model and test the 1B and 4B alternatives.
+
+Why did the estimates change so much from Kaplan to Chinchilla? [Porian et al.](https://arxiv.org/abs/2406.19146) reproduced the comparison and traced much of the difference to three choices. They counted the output layer’s computation, shortened warmup, and tuned the optimizer for different scales. Imagine a 2,000-step warmup in a 5,000-step run and a 50,000-step run. It consumes 40% of one run and 4% of the other. A scaling study can end up measuring which run had time to finish warming up.
+
+### What can the small runs predict?
+
+[Meta’s extrapolation](https://arxiv.org/pdf/2407.21783#page=8) went from a largest sweep budget of 10²² FLOPs to a planned **3.8 × 10²⁵ FLOPs**, a factor of 3,800. The fitted split suggested 402B parameters and 16.55T tokens. The [flagship run](https://arxiv.org/pdf/2407.21783#page=1) used 405B and 15.6T, about 39 tokens per parameter. The curves had flattened near their minima. Several nearby configurations looked competitive.
+
+How sensitive is a forecast over that distance? Take the fitted minimum of the last sweep alone, about 238B tokens at 10²² FLOPs. With a token exponent of 0.50, multiply 238B by the square root of 3,800 to get **14.7T tokens**. Move the exponent to 0.55 and the estimate becomes **22.2T**. This calculation fixes one point to isolate the effect of the slope. Meta estimated both the slope and the starting level from all ten budgets.
+
+[Change the token exponent](https://twist-shan.github.io/posts/2026/11/pre-training/#forecast-lab)
+
+### From validation loss to task accuracy
+
+Three predictions often get called “the scaling law.” They need different measurements.
+
+1. **Which size should we train?** Fit the location of the minimum across budgets. This gives the split we just worked through.
+2. **How low will validation loss go?** Fit the loss at those minima. In [Chinchilla’s joint fit](https://arxiv.org/pdf/2203.15556#page=6), loss has a floor, a penalty for limited model size, and a penalty for limited training data. Along the fitted optimum, the gap above the floor shrinks by a fixed fraction each time compute quadruples. As a simple example, suppose the fitted floor is 1.50 and two successive losses are 2.00 and 1.90. The gap shrank from 0.50 to 0.40. Another 4× would predict a gap of 0.32 and a loss of **1.82**.
+3. **How many questions will the model answer correctly?** [Meta’s task forecast](https://arxiv.org/pdf/2407.21783#page=9) first predicted the loss on correct answers, normalized by answer length in characters. The team then used small runs and older Llama 2 models to fit an S-shaped curve from that task-specific loss to accuracy. A correct answer can become more probable for a long time before it overtakes the best wrong answer.
+
+Before trusting a forecast, I’d hide the two largest budgets and repeat the whole procedure. Record the proposed size, the predicted loss, and how much worse the proposed run scores than the best available run at that budget. A size prediction can be quite far off while costing very little loss on a flat curve. In Section 13, Marin’s first held-out scale looked reassuring. The next one revealed a data problem.
+
+Finally, go back to our 4B, 80B plan at four times the original budget. Keeping math at 10% now means **eight passes**. To preserve the four-pass condition from the 2B run, we need 2B distinct math tokens or a 5% math share. With the smaller share, 4B tokens move back to the web pool. The scaling forecast gives the data team a concrete collection target.
+
+### From FLOPs to days
+
+At a hypothetical **cluster-wide** 500,000 tokens per second, the 80B-token plan takes 160,000 seconds, or about 1.85 days of active training. If the cluster spends 90% of its allocated time training at that speed, reserve about 2.06 days. A throughput measurement that already includes interruptions should be used directly.
+
+Measure throughput using the intended sequence lengths and storage paths. A single slow data worker can leave its peers waiting at synchronization points. Log processed tokens per second, valid targets per second, time waiting for data, and time spent saving or evaluating. Model FLOPs utilization compares estimated model computation per second with hardware peak throughput. Padding can keep an accelerator busy while adding no useful targets.
+
+For an example with real hardware, take the 7B run in [Olmo 3, Tables 34–35](https://arxiv.org/pdf/2512.13961#page=85). Multiply the number of sequences by their length to get positions per update. Divide the stage budget by that number to estimate the update count.
+
+| Phase | Sequences per update | Length | Positions per update | Budget | Approx. updates |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pre-training | 512 | 8,192 | 4,194,304 | 5.93T | 1.41M |
+| Mid-training | 256 | 8,192 | 2,097,152 | 100B | 47.7K |
+| Long context | 64 | 65,536 | 4,194,304 | 50B | 11.9K |
+
+The last stage processes half as many tokens as mid-training and twice as many positions per update. It takes about a quarter as many updates. How much time does that save?
+
+Near the end of mid-training, 128 H100s each processed about 8,500 tokens per second, or **1.09M tokens per second** together. For long context, 256 H100s each processed about 4,000, or **1.02M** together. At those rates a mid-training update takes about 1.9 seconds and a long-context update about 4.1 seconds. The last stage would finish in about half the time on twice the hardware. The team improved throughput during training, so these estimates describe the final configurations.
+
+## 10. Why did training loss jump?
+
+A loss spike is easy to see. A data error can be harder to recognize because a model can learn the wrong distribution quite smoothly.
+
+Imagine changing the math share from 5% to 20%. The model’s mean losses on web and math stay at 2 and 4. The training average jumps from **2.1 to 2.4** with the weights frozen. Recompute both checkpoints on the original mixture and the apparent regression disappears.
+
+[Reweight the two losses](https://twist-shan.github.io/posts/2026/11/pre-training/#loss-lab)
+
+| Observation | First check |
+| --- | --- |
+| Training loss jumps, fixed validation losses stay flat | Inspect the source counts, active masks, sequence lengths, and document order on both sides of the jump. |
+| Loss becomes non-finite across several sources | Recover the affected batch IDs and inspect gradient norms, precision, and the last finite checkpoint. |
+| Validation loss improves abruptly on just one benchmark | Search the newly introduced shards for question text, answer formats, and related source documents. |
+| A small language keeps improving on train but deteriorates on validation | Plot the gap against that language's cumulative passes and inspect repeated examples. |
+
+A fixed validation set dominated by English can miss a problem confined to a small language. Keep per-source curves beside the aggregate so a flat average is interpretable.
+
+### What does it mean to resume?
+
+For a staged run, save the model, optimizer, scheduler, any loss-scaler state, the update and token counters, and the random states. The data side needs the manifest version, mixture schedule, sampler state, shard positions, and partially packed documents. If workers prefetch examples, the checkpoint needs to identify which examples the model actually consumed.
+
+A simple resume test is to log the document IDs and target counts of the next several batches, restart at the checkpoint, and compare those records. Matching the next learning rate alone would miss a repeated shard. If the world size changes, the loader needs an explicit rule for assigning the remaining global sequence to the new workers.
+
+### What can intermediate checkpoints tell us?
+
+[Pythia](https://arxiv.org/abs/2304.01373) released intermediate weights and tools for reconstructing the data order. This makes it possible to ask whether a change in behavior follows exposure to particular examples.
+
+One recent [study of entity comparison](https://arxiv.org/abs/2611.16882) illustrates why I like to look at the errors themselves. In controlled 163M-model runs, the authors saw periods where answers favored the more frequent entity, then a particular position, and eventually the correct entity. Changing the statistics of the synthetic examples changed which phases occurred. Consider a flat accuracy curve in that light. A model can replace one unreliable rule with another while answering roughly the same number of questions correctly.
+
+## 11. When does pre-training become mid-training?
+
+I use **mid-training** here for a deliberate interval of continued base-model training that prepares a general checkpoint for particular uses, often by changing the mixture. **Annealing** refers to reducing the learning rate. **Supervised fine-tuning (SFT)** typically presents an instruction and a desired response, often scoring just the response. A worked solution might appear in all three settings.
+
+To reconstruct the transition, locate the checkpoint and write down what the sampler draws, which tokens receive loss, and how the learning rate changes on the next update.
+
+### One transition in three reports
+
+| Run | What the team changed | What else changed? |
+| --- | --- | --- |
+| [Qwen3, S1 to S2](https://arxiv.org/pdf/2505.09388#page=4) | After over 30T general tokens, about 5T tokens with more STEM, coding, reasoning and synthetic material | Sequence length stayed at 4,096. Learning-rate decay accelerated. |
+| [Nemotron 3 Nano, Phase 1 to 2](https://arxiv.org/pdf/2512.20848#page=9) | The math share went from 6.4% to 12.5% and `stem-sft` from 11.1% to 22.3%. The separate `code` share stayed at 14%. | The learning rate was already declining. Sequence length stayed at 8,192. |
+| [Olmo 3 Base 7B](https://arxiv.org/pdf/2512.13961#page=86) | The 5.93T main mixture gave way to 100B tokens of Dolmino, including math, code, questions, and reasoning traces. | The global token batch halved, sequence length stayed at 8,192, and the learning rate followed a new linear decay. |
+
+The label `sft` in NVIDIA’s mixture describes the data. To reconstruct the training stage we still need the schedule. Qwen changed the content and accelerated learning-rate decay together. NVIDIA separated those changes by 3.5T tokens.
+
+Olmo’s [7B schedule](https://arxiv.org/pdf/2512.13961#page=86) makes the distinction especially clear. Pre-training ended at a learning rate of 0.00003. Mid-training started at 0.0002074 with zero warmup steps and decayed linearly to zero. The team also halved the batch size. Simply extending the tail of the first learning-rate curve would give a very different run.
+
+### What fills a 100B-token mid-training run?
+
+[Olmo 3, Table 5](https://arxiv.org/pdf/2512.13961#page=21) lists about 2.19T candidate tokens and the 99.95B selected for Dolmino. Two sources contributed exactly the same number of tokens at the precision reported. Science PDFs supplied 4.99B out of 240B available. The STEM-heavy crawl supplied 4.99B out of just 5.21B.
+
+Compare each family's share of the candidate pool with its share of the final mix. Within each family, the last column divides a source's selected tokens by its own available tokens.
+
+| Family | Source | Pool (B) | Selected (B) | Selected / pool |
+| --- | --- | ---: | ---: | ---: |
+| Web | Common Crawl (HQ) | 1320 | 22.4 | 1.7% |
+| Web | STEM-Heavy Crawl | 5.21 | 4.99 | 95.8% |
+| Science PDFs | olmOCR (HQ) | 240 | 4.99 | 2.1% |
+| Math | Dolmino Math | 10.7 | 10.7 | 100.0% |
+| Math | CraneMath | 5.62 | 5.62 | 100.0% |
+| Math | MegaMatt | 3.88 | 1.73 | 44.6% |
+| Math | TinyMATH Mind | 0.899 | 0.898 | 99.9% |
+| Math | TinyMATH PoT | 0.241 | 0.241 | 100.0% |
+| Code | StackEdu (FIM) | 21.4 | 10 | 46.7% |
+| Code | CraneCode (synthetic Python) | 18.8 | 10 | 53.2% |
+| QA | Reddit to Flashcards | 21.6 | 5.9 | 27.3% |
+| QA | Nemotron Synth QA | 487 | 5 | 1.0% |
+| QA | Wiki to RCQA | 4.22 | 3 | 71.1% |
+| Reasoning | General Reasoning Mix | 2.48 | 1.87 | 75.4% |
+| Reasoning | QWQ Reasoning Traces | 4.77 | 1.87 | 39.2% |
+| Reasoning | Llama Nemotron Reasoning Traces | 20.9 | 1.25 | 6.0% |
+| Reasoning | OpenThoughts2 Reasoning Traces | 5.6 | 1.25 | 22.3% |
+| Reasoning | OMR Rewrite FullThoughts | 0.85 | 0.85 | 100.0% |
+| Reasoning | Code Meta-Reasoning | 1.27 | 0.459 | 36.1% |
+| Reasoning | Math Meta-Reasoning | 1.05 | 0.381 | 36.3% |
+| Reasoning | Gemini Reasoning Traces | 0.246 | 0.246 | 100.0% |
+| Reasoning | Program-Verifiable | 0.438 | 0.159 | 36.3% |
+| Instructions | Dolmino 1 Flan | 16.8 | 5 | 29.8% |
+| Instructions | Tulu 3 SFT | 1.61 | 1.1 | 68.3% |
+
+The two 4.99B contributions each account for about 5% of the run. Double the allocation to science PDFs and there are still plenty of fresh documents. Double the allocation to the STEM-heavy crawl and we need 9.98B tokens from a pool of 5.21B. Without a new crawl, that means **1.92 passes** on average.
+
+Code offers a different comparison. The team gave equal space to StackEdu with fill-in-the-middle and CraneCode, a synthetic Python dataset. A single “20% code” label would hide both the choice of language and the distinction between transforming an existing example and generating a new one.
+
+A team with only 1B tokens of a new source has another reason to consider a short stage. Using that material once accounts for 0.02% of a 5T-token run but 1% of a 100B-token continuation. The source gains 50 times the local weight with the same number of copies.
+
+## 12. How would we test a new mid-training mixture?
+
+Suppose a new set of worked math problems arrives halfway through training. The team has to decide whether to replace part of the next few billion tokens with those problems. How cheaply can we test that decision?
+
+A **microanneal** branches from an existing checkpoint and runs a short continuation with a decaying learning rate. Both branches should get the same token budget and schedule if we want to study the data change. The baseline must go through the cooldown too. Otherwise the comparison mixes the effect of the new data with the benefit of lowering the learning rate.
+
+[Meta's Llama 3 team](https://arxiv.org/pdf/2407.21783#page=6) took an 8B model halfway through training and annealed it to zero learning rate over 40B tokens. A candidate received 30% of this trial, or **12B tokens**. The usual mixture supplied the other 28B.
+
+The [Olmo 3 team, Section 3.5.1](https://arxiv.org/pdf/2512.13961#page=22) used three comparisons to decide which sources to keep.
+
+1. **Screen a source.** In a standard trial, train on 5B candidate tokens plus 5B web tokens. Give the control 10B web tokens. A smaller pool could get a shorter trial with 2.5B tokens on each side of the mix.
+2. **Combine the winners.** Put promising sources into a full 100B mixture and train through the entire schedule. The team ran five major rounds of these tests, carrying strong sources forward.
+3. **Instruction-tune the checkpoints.** Compare the resulting models on the post-training evaluations. A gain on the base model now has a second chance to affect the decision.
+
+The candidate gets half of a standard screening run. Its place in the final mixture depends on what else made the cut and how many fresh tokens it can supply.
+
+There is one more detail in the [32B training schedule](https://arxiv.org/pdf/2512.13961#page=86). The team ran the 100B mid-training recipe twice with different data orders and averaged the resulting model weights. Budgeting for the job requires 200B processed tokens. Tracing either checkpoint’s history gives a 100B continuation. A single 200B continuation would expose the second half of the data to a model already updated on the first half.
+
+### Marin 8B and the missing question formats
+
+In [Marin's 8B retrospective](https://marin.community/blog/2025/05/19/marin-8b-retro/), increasing the share of ostensibly high-quality documents helped loss on related validation corpora. The team did not initially see the same benefit on general tasks. One explanation they considered was that broad web text contains formats useful for few-shot learning, such as questions with alternatives, that appear less often in academic prose.
+
+They tried adding FLAN, a collection of tasks expressed as instructions. Here is how to read the comparisons in their account.
+
+| Short continuation | What the team observed |
+| --- | --- |
+| 100% original mixture | Reference for the other continuations |
+| 70% original, 30% candidate | Better loss on related text could accompany weaker task results |
+| 70% original, 30% FLAN | Fell short of the reference on the task comparison |
+| 70% original, 15% FLAN, 15% candidate | The team favored this split within its experiment budget |
+
+The team preferred the 15% FLAN, 15% candidate split. Both the subject matter and the question format changed. To isolate the effect of format, we could present the same facts as prose in one branch and as multiple-choice questions in the other.
+
+### What decides which mixture goes into the full run?
+
+I’d compare the branches on four outcomes.
+
+1. **Held-out loss by source.** Did the model improve on other documents about the same subject?
+2. **Problems with new wording and new answers.** Does it still improve when templates and source families are held apart?
+3. **Retention.** What happened to the languages and tasks that gave up training tokens?
+4. **Performance after a common SFT run.** Does the difference persist when both checkpoints see the same instructions, targets, and training budget?
+
+That last comparison can change the decision. [Liu, Neubig, and Xiong](https://arxiv.org/abs/2510.14865) compare mixtures of general and specialized material with continuations on specialized data alone. In their controlled experiments, the benefits after fine-tuning were particularly clear for math and code. Their code experiments also show an interaction between how early a source enters training and how heavily it can be weighted.
+
+A second line of work asks whether we should introduce the material much earlier. In [The Finetuner's Fallacy, Figures 8–9](https://arxiv.org/html/2603.16177v2), a music corpus was varied from 3M to 300M tokens. At high training budgets the smaller pools were more vulnerable to excessive repetition. The two-row calculation in Section 5 separates a change in timing from a change in the number of passes.
+
+## 13. Reading Marin's runs from the checkpoints
+
+A published list of ingredients can conceal the most informative part of a run. Marin's 8B training went through a cooldown, a return to a higher learning rate, and another cooldown. The team had nearly exhausted one source, then obtained more time to train. Those changes explain some of the schedule better than a theory about which documents should come first.
+
+### The 8B trajectory
+
+The milestones below are approximate, from the [8B retrospective](https://marin.community/blog/2025/05/19/marin-8b-retro/), [training script](https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp600_tootsie.py), and [released checkpoints](https://huggingface.co/marin-community/marin-8b-base).
+
+| Cumulative tokens | Phase | How the data changed |
+| --- | --- | --- |
+| 0–3.78T | Kestrel and Ocelot | 92.6% DCLM Baseline, 6.1% StarCoder Data, and 1.3% ProofPile 2. |
+| 3.78–4.78T | Jellyfish | 67.8% DCLM HQ, 2.2% StarCoder, and 30% other sources, including 10.8% peS2o and 6.3% FineMath 3+ of the whole mixture. |
+| 4.78–11.1T | Phoenix | Learning rate rose again and the web component shifted toward Nemotron-CC. |
+| 11.1–12.4T | Starling | 70% Nemotron-CC. The remaining 30% included FLAN and FineMath 3+ at about 3% each of the total. |
+| 12.4–12.7T | Deeper Starling | Same mixture, with the learning rate held at 0.000017. |
+
+One number in Starling deserves a closer look. FLAN received a **10× oversampling multiplier** and ended up at **3% of all tokens**. The script first multiplies each source’s estimated size by its multiplier, divides by the sum inside the group, and then multiplies by the group’s 30% allocation. A multiplier applies before normalization.
+
+Now follow the other 70% through the scripts. Code and proof data switch sides between the 8B and 32B recipes.
+
+| Recipe | The sources that share 70% | What is in the other 30%? |
+| --- | --- | --- |
+| 8B short screening trial | The pre-training mixture at the branch point | In one trial, FLAN and a candidate source in equal parts |
+| [8B Starling](https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp600_tootsie.py) | Nemotron-CC | StarCoder Data, ProofPile 2, FLAN, math, and other sources |
+| [32B Mantis](https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp1529_32b_mantis_cooldown.py) | Nemotron-CC **plus** StarCoder Data and ProofPile 2 | MegaMath, FineMath, FLAN, and other sources, later joined by Python data |
+
+At 8B, increasing the weight of a new source within the 30% group takes tokens away from StarCoder and ProofPile 2. Mantis puts those two sources in the 70% group, so their shares stay fixed when the smaller group changes.
+
+### Why the 32B team went back to step 160,000
+
+The first 32B cooldown, Bison, had a peculiar problem. GSM8K performance depended heavily on the prompt format. The [team's investigation](https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/#phase-4-midtraining-runs) found that a math bundle had included the test file. The preprocessing code had been corrected, but a cached copy on the cluster still contained the questions. Inspecting the current code would have missed the problem.
+
+A second anomaly appeared near step 190,000. Training loss shifted and stayed there while validation losses looked comparatively stable. The team suspected correlations in the shuffled order of examples.
+
+Select an event to inspect its training configuration. Follow both branches from the checkpoint at step 160,000.
+
+[Follow the Bison and Mantis branches](https://twist-shan.github.io/posts/2026/11/pre-training/#marin-branches)
+
+Mantis returned to the same checkpoint, switched to a Feistel shuffle, replaced part of the math mixture, and added filtered Python at step 174,000. The optimizer schedule stayed fixed. The [released 32B base model](https://huggingface.co/marin-community/marin-32b-base) comes from this second branch. The two branches compare complete recipes. Separating the shuffle effect would require another branch that changes just the permutation.
+
+For the next run, hash the cached shards and compare them with the manifest. Then read a sample **through the production loader** and run the overlap test again. A preprocessing fix only reaches training once the loader picks up the rebuilt artifacts.
+
+### Delphi and an unexpectedly good math loss
+
+In [Marin’s Delphi investigation](https://storage.googleapis.com/marin-public/ahmad/delphi-midtraining/2026.07.01/index.html), the team tried the holdout test from Section 9. They used runs with up to 3 × 10²⁰ FLOPs of base pre-training to predict math validation loss **at the end of mid-training**. They kept the 10²¹ and 10²² runs out of the fit. The first forecast missed by about 3%. The next missed by nearly 19%. What made the larger model look so much better than expected?
+
+In the `p33m67`, `K=0.20`, `lr0.50` series, about 67% of the mixture was math. Each continuation used 20% as many tokens as its base run. A bigger base therefore saw more math tokens during mid-training. A separate set of comparisons held continuation length fixed at 1B, 2B, 4B, or 8B tokens.
+
+The first scan found zero exact document hashes in common. A second pass compared overlapping five-character sequences. At a Jaccard similarity of 0.75 or higher, 9,757 of 57,243 validation documents had a near match. Different windows of the same source could also end up in opposite splits. The team replayed the training stream to identify which matches the model had actually seen, then refit the forecast using the clean subset.
+
+Here are the two held-out budgets from the [team’s exposure analysis](https://github.com/marin-community/marin/issues/6742). Read down each pair to see how much the forecast changes when the evaluation documents change.
+
+| Base FLOPs | Math validation set | Predicted loss | Measured loss | Relative error |
+| ---: | --- | ---: | ---: | ---: |
+| 10²¹ | Original | 0.816858 | 0.793657 | +2.92% |
+| 10²¹ | Clean subset | 0.958999 | 0.954208 | +0.50% |
+| 10²² | Original | 0.665313 | 0.561143 | +18.56% |
+| 10²² | Clean subset | 0.848331 | 0.824991 | +2.83% |
+
+At 10²² FLOPs, subtracting 0.561143 from 0.665313 gives an overshoot of 0.104170. Divide by the measured loss to get **+18.56%**. On the clean subset, the measured loss is higher and the forecast is much closer. The model weights are the same in both rows.
+
+There are two kinds of holdout here. Leaving the largest **runs** out of the fit tests extrapolation. Keeping related **documents** out of training tests generalization. The first check worked exactly as intended. It exposed a problem with the second.
+
+This is one reason to retain the exact sampling order. An immutable shard manifest and a reproducible sampler let the team reconstruct which documents a model encountered at each scale.
+
+## 14. What changes when the context gets longer?
+
+Pack 128 documents of 1,000 tokens each into one sequence and isolate attention within each document. The model processes 128,000 tokens, yet no attention head can look back even 1,000 positions. Even within a single long paper, the preceding sentence often suffices to predict the next word.
+
+For a long-context recipe I would ask three questions. How long are the training sequences? How much contiguous material does each contain? Which predictions become easier when the model can see the beginning of the document?
+
+| Team | What the public recipe tells us |
+| --- | --- |
+| [Llama 3 405B, Section 3.4.2](https://arxiv.org/pdf/2407.21783#page=14) | Roughly 800B tokens across six stages from 8K to 128K. Before advancing, Meta checked recovery on short-context evaluations and retrieval of a hidden item at the new length. |
+| [DeepSeek-V3, Section 4.3](https://arxiv.org/pdf/2412.19437#page=23) | The two extension stages paired 32K with a batch of 1,920 and 128K with a batch of 480. Quadrupling length and quartering the batch kept the number of input positions per step constant. |
+| [Olmo 3 7B, Section 3.6](https://arxiv.org/pdf/2512.13961#page=30) | The 50B-token extension to 65,536 used about 34% long-context material and 66% from the shorter mid-training mix. |
+| [Nemotron 3 Nano, Section 2.5](https://arxiv.org/pdf/2512.20848#page=9) | A 121B-token extension drew 79% from the second-phase mixture, 20% from document QA, and 1% from synthetic retrieval data. Batches combined short and long sequence lengths across the run. |
+
+DeepSeek held the number of input positions fixed while lengthening the sequences. Longer attention still changes the cost per step. NVIDIA’s 79/20/1 split describes data sources. The team also tried using only 512K sequences, then brought 4K sequences back into the run to recover short-context performance.
+
+### Testing whether the distant text matters
+
+Take a paper that defines two nearly identical quantities in its introduction and compares them thirty pages later. One test asks the model to retrieve the definition. Another asks it to decide which of the two quantities appears in a reported result. A third removes the defining paragraph. If the answer is still obvious, the question tells us little about long-range use.
+
+For a language-model evaluation, score the same target near the end of a document twice, once with the full prefix and once with only the recent part. A reduction in loss identifies a position where the distant context helped prediction. The [Olmo 3 long-context analysis](https://arxiv.org/pdf/2512.13961#page=31) uses this idea to study which text benefits from long context. A copied sentence can also benefit substantially. I would inspect a sample of high-gain positions before interpreting the gap as evidence of reasoning across sections.
+
+Finally, repeat the long-context checks after instruction tuning. [Meta's Llama 3 team](https://arxiv.org/pdf/2407.21783#page=24) observed regressions when using only short-context SFT data. Verifying retrieval at the end of pre-training answers an earlier question than verifying it in the model users receive.
+
+## 15. How do we update a model when new data arrives?
+
+A team adapting an existing base model to engineering manuals and a team refreshing a model every month can both use **continued pre-training**. The second team faces an extra constraint. Next month's starting point will be the model produced this month. Over many updates, which old information should it retain?
+
+Consider a library that changes a function's default argument. Its old manual can still be the best source for explaining the function, but the example call now produces a different result. A model may need to answer both “How does the current release behave?” and “Why did this old script produce that output?” A single undated validation set cannot tell us which behavior we improved.
+
+### Replay is a decision about the evaluation date
+
+In [TiC-LM](https://aclanthology.org/2025.acl-long.1551/), the authors compare continuing on new data, revisiting old data, and retraining. Their [replay analysis](https://aclanthology.org/2025.acl-long.1551.pdf#page=37) favors more replay for the slower-changing NumPy documentation and less for the faster-changing PyTorch documentation in their evaluation.
+
+For an update to a collection of technical manuals, I’d organize the work around the documents that changed.
+
+1. Freeze the old manifest. Link revised documents to their predecessors and keep their effective dates. Classify incoming records as additions, revisions, or repeated copies.
+2. Build three evaluation slices before training. Use new questions answerable from the latest material, stable questions with unchanged answers, and version-specific questions where the two answers differ.
+3. Compare a new-data continuation with a replay mixture at the same total number of processed tokens. Record how many new tokens replay displaced. If the question is about equal exposure to new data, budget a separate comparison.
+4. Evaluate the old and new checkpoints on every slice, including a date-conditioned version of conflicting questions. Save enough state to reproduce the update that becomes the next starting point.
+
+In this setup, degradation on stable questions suggests forgetting. Giving the old answer to a question about the current version suggests failed updating. Those problems can look identical in an aggregate score, yet they suggest opposite changes to the replay weight.
+
+## 16. Where should the next unit of compute go?
+
+The fixed budget in Section 9 covered pre-training. An actual project may also pay for a teacher to generate data, a verifier to check it, rollouts for reinforcement learning, and inference for a large number of users. I would separate three decisions before trying to put them into one calculation.
+
+### Can a different base make the same post-training more useful?
+
+A base model might be difficult to evaluate with a chat prompt yet adapt quickly once shown the response format. Another might already recognize the format because it has seen many similar examples. To compare them, keep the post-training examples, order, objective, and budget fixed. Report both the base and the resulting model.
+
+A [December 2026 preprint](https://arxiv.org/html/2612.10296v1) compared 1.7B models pre-trained on 300B tokens using four data sources. Adding instruction and reasoning data to pre-training improved reasoning and instruction scores under a common supervised fine-tuning and preference-training procedure in all four settings. It is evidence that the composition of pre-training can matter after post-training. To isolate *when* the material belongs, we would also need to move the same examples between stages while controlling their total exposure.
+
+[DeepSeek-V4](https://arxiv.org/pdf/2606.19348#page=24) filters mass-produced, templated pages from its web collection and deliberately adds agentic examples during mid-training. A trace that records an action, its observed result, and the next decision offers supervision that a generated page of generic advice may lack.
+
+### When should we switch from pre-training to reinforcement learning?
+
+For a fixed model size, compare base checkpoints trained under different token budgets. For each checkpoint, spend an equal amount on SFT, then give reinforcement learning (RL) whatever remains of the total training budget. A checkpoint with less pre-training leaves more compute for RL. Looking only at improvement during RL could favor a starting model that had more room to improve.
+
+[Shen et al., Figure 2 and Section 3.2](https://arxiv.org/pdf/2607.16097#page=6) did this in a controlled chess setting. For each of four model sizes they compared 8–11 pre-training checkpoints. As the total budget grew, the strongest single-attempt results often allocated a larger fraction to RL. For some larger models, longer pre-training was more useful when the metric allowed 16 attempts.
+
+A user asking for one move cares about the first answer. A search procedure with a reliable checker may benefit from several different promising moves. Even within chess, changing which of these two outcomes we value can change when it pays to switch to RL.
+
+### How many times will the model be used?
+
+Section 9 fixed the training budget and asked which model would reach the lowest loss. A serving team can fix a quality target instead and look for the cheapest way to meet it over the model’s lifetime.
+
+Imagine two models that reach the same task accuracy. The smaller one takes an extra 1,000 accelerator-hours to train and saves 0.1 accelerator-seconds per request on the same hardware. The extra 3.6 million accelerator-seconds break even at **36 million requests**. I’d measure that saving with the expected input lengths, output lengths, batching, and latency target.
+
+[Sardana et al., Figure 6](https://arxiv.org/pdf/2401.00448#page=8) worked through this choice for a quality target anchored to a 30B Chinchilla-style model. For 1.5 billion requests their cost model favored training 16B parameters on 3.35T tokens, roughly **209 tokens per parameter**, with an estimated 17% saving. They assumed 70 input and 215 output tokens per request and much lower hardware utilization for generation than for training. Paying for repeated generation changes the preferred split.
+
+The [Train-to-Test scaling study](https://arxiv.org/abs/2604.01411) goes further by varying model size, training tokens, and the number of attempts per question. Its experiments on eight tasks favor longer training of smaller models in settings that account for repeated sampling. A common metric here is **pass@k**, the chance that at least one of k attempts succeeds. If the user only sees one result, the system also needs a way to recognize that successful attempt. The verifier's mistakes and cost belong in the comparison.
+
+For synthetic math, the same calculation needs the cost of generating and checking solutions, including rejected examples. Spread that cost across the training runs that reuse the resulting corpus.
+
+### A recipe you can reconstruct
+
+If a colleague tells me that doubling the math fraction improved a model, these are the six entries I’d look for in the run log.
+
+| Field | What I would record |
+| --- | --- |
+| Starting point | Checkpoint, tokenizer, and which optimizer and loader states carry over |
+| Corpus | Versioned pools, usable tokens, source families, rejected examples, and evaluation exclusions |
+| Schedule | Token budget, weights, expected passes, displaced sources, learning rate, and sequence length at each transition |
+| Realized batches | Tokens actually consumed, valid targets, repetition by source, and any changes after a restart |
+| Comparison | Same-budget baseline, fixed validation slices, unseen tasks, retention checks, and the common post-training recipe |
+| Cost | Data generation, screening runs, training, verification, and expected inference workload |
+
+Back to NVIDIA’s last 1.5T tokens. By the time the math share rose from 6.4% to 12.5%, the model had seen 89% of its `math` tokens. Did concentrating the remaining 11% at the end help?
+
+I’d start two continuations from the 23.5T checkpoint and give each 1.5T tokens under the same learning-rate schedule. One would keep the original mixture. The other would follow NVIDIA’s second phase. I’d test both on fresh math problems and on tasks drawn from the sources that lost training weight. That would measure the effect of switching the whole recipe. To test timing alone, I’d go back to the two schedules from Section 5 and hold each source’s total token count fixed.
+
+## An annotated reading path
+
+- **To build the corpus**, start with [FineWeb](https://arxiv.org/abs/2406.17557) for the sequence of web-processing decisions and [FineWeb2](https://arxiv.org/abs/2506.20920) for what changes across languages. Read [Nemotron-CC](https://aclanthology.org/2025.acl-long.123/) for a concrete link between classifier scores and continued-training trials.
+- **To choose a mixture**, compare [DoReMi](https://arxiv.org/abs/2305.10429) with [RegMix](https://arxiv.org/abs/2407.01492). Then read [Marin's account](https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/) with one question in mind. Will a small run repeat each source as often as the large run?
+- **To plan a scaling study**, read [Chinchilla, Figure 3 and Table 2](https://arxiv.org/pdf/2203.15556#page=6) alongside [Llama 3, Figures 2–4](https://arxiv.org/pdf/2407.21783#page=8). Follow one budget to its lowest measured loss, then separate the predicted token count from the forecast of downstream accuracy.
+- **To read an industrial recipe**, put [Llama 3, Section 3](https://arxiv.org/pdf/2407.21783#page=5), [Qwen3, Section 3](https://arxiv.org/pdf/2505.09388#page=4), and [Nemotron 3 Nano, Figure 3](https://arxiv.org/pdf/2512.20848#page=9) side by side. Try to reconstruct the cumulative tokens per source and mark every quantity the reports leave unspecified.
+- **To follow a decision through training**, read the [Marin 8B trial history](https://marin.community/blog/2025/05/19/marin-8b-retro/) before the [32B restart](https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/). Finish with the [Delphi analysis](https://storage.googleapis.com/marin-public/ahmad/delphi-midtraining/2026.07.01/index.html) for a case where changing the validation set changed the apparent scaling result.
+- **To implement the examples**, save [the companion script](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_recipe.py) and run `python pretraining_recipe.py` with Python 3.9 or later. It uses the standard library. Try setting both math shares to 8%, change the two document-boundary switches separately, and reproduce the compute and extrapolation examples in Section 9.
