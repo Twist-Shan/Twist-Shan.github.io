@@ -7,20 +7,19 @@
 <link href="/favicon.ico?v=ls-serif-1" rel="icon" sizes="16x16 32x32 48x48 64x64">
 <link href="/images/favicon.svg?v=ls-serif-1" rel="icon" sizes="any" type="image/svg+xml">
 <link href="/images/apple-touch-icon-180x180.png?v=ls-serif-1" rel="apple-touch-icon" sizes="180x180">
-<link rel="canonical" href="https://twist-shan.github.io/posts/2026/11/pre-training/">
+<link rel="canonical" href="https://twist-shan.github.io/posts/2026/12/pre-training/">
 <title>LLM Pre-training: From Data Curation to Mid-Training and Beyond — Liang (Twist) Shan</title>
 <meta name="description" content="How teams curate training data, use scaling laws to choose model size and token budgets, and test what changes during mid-training.">
 <meta name="author" content="Liang (Twist) Shan">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#faf9f5">
 <meta property="og:type" content="article">
-<meta property="og:url" content="https://twist-shan.github.io/posts/2026/11/pre-training/">
+<meta property="og:url" content="https://twist-shan.github.io/posts/2026/12/pre-training/">
 <meta property="og:title" content="LLM Pre-training: From Data Curation to Mid-Training and Beyond">
 <meta property="og:description" content="How teams curate training data, use scaling laws to choose model size and token budgets, and test what changes during mid-training.">
-<meta property="article:published_time" content="2026-11-22T12:00:00+08:00">
-<meta property="article:modified_time" content="2026-12-12T12:00:00+08:00">
+<meta property="article:published_time" content="2026-12-12T12:00:00+08:00">
 <meta name="twitter:card" content="summary">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BlogPosting", "headline": "LLM Pre-training: From Data Curation to Mid-Training and Beyond", "description": "How teams curate training data, use scaling laws to choose model size and token budgets, and test what changes during mid-training.", "articleSection": "Notes", "mainEntityOfPage": "https://twist-shan.github.io/posts/2026/11/pre-training/", "url": "https://twist-shan.github.io/posts/2026/11/pre-training/", "datePublished": "2026-11-22", "dateModified": "2026-12-12", "author": {"@type": "Person", "name": "Liang (Twist) Shan", "url": "https://twist-shan.github.io/"}}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BlogPosting", "headline": "LLM Pre-training: From Data Curation to Mid-Training and Beyond", "description": "How teams curate training data, use scaling laws to choose model size and token budgets, and test what changes during mid-training.", "articleSection": "Notes", "mainEntityOfPage": "https://twist-shan.github.io/posts/2026/12/pre-training/", "url": "https://twist-shan.github.io/posts/2026/12/pre-training/", "datePublished": "2026-12-12", "dateModified": "2026-12-12", "author": {"@type": "Person", "name": "Liang (Twist) Shan", "url": "https://twist-shan.github.io/"}}</script>
 <script>try{document.documentElement.dataset.theme=localStorage.getItem('quiet-theme')||localStorage.getItem('liang-theme')||'light'}catch(e){}</script>
 <link href="/assets/css/studio.css" rel="stylesheet">
 <link href="./pre-training.css" rel="stylesheet">
@@ -35,7 +34,7 @@
 <div id="contents" class="items"><a href="#four-ideas-to-remember">Four ideas to remember</a><a href="#1-what-does-a-training-recipe-count">1. What does a training recipe count?</a><a href="#2-what-survives-extraction">2. What survives extraction?</a><a href="#3-what-does-a-quality-score-learn">3. What does a quality score learn?</a><a href="#4-which-copies-should-we-remove">4. Which copies should we remove?</a><a href="#5-how-many-times-will-the-model-see-a-source">5. How many times will the model see a source?</a><a href="#6-how-do-teams-choose-the-weights">6. How do teams choose the weights?</a><a href="#7-when-is-rewriting-better-than-rereading">7. When is rewriting better than rereading?</a><a href="#8-what-reaches-the-loss-after-packing">8. What reaches the loss after packing?</a><a href="#9-how-do-scaling-laws-guide-a-training-run">9. How do scaling laws guide a training run?</a><a href="#10-why-did-training-loss-jump">10. Why did training loss jump?</a><a href="#11-when-does-pre-training-become-mid-training">11. When does pre-training become mid-training?</a><a href="#12-how-would-we-test-a-new-mid-training-mixture">12. How would we test a new mid-training mixture?</a><a href="#13-reading-marin-s-runs-from-the-checkpoints">13. Reading Marin&#x27;s runs from the checkpoints</a><a href="#14-what-changes-when-the-context-gets-longer">14. What changes when the context gets longer?</a><a href="#15-how-do-we-update-a-model-when-new-data-arrives">15. How do we update a model when new data arrives?</a><a href="#16-where-should-the-next-unit-of-compute-go">16. Where should the next unit of compute go?</a><a href="#an-annotated-reading-path">An annotated reading path</a></div></nav>
 <main id="main"><header class="unified-hero">
 <p class="hero-eyebrow"><span aria-hidden="true"></span>Language-model training · implementation notes</p>
-<h1 id="article-title"><em>LLM Pre-training</em>: From Data Curation to Mid-Training and Beyond</h1><div class="preview-reading"><time datetime="2026-11-22">2026-11-22</time> · Updated <time datetime="2026-12-12">2026-12-12</time> · <span style="display:inline-block">Estimated reading time: 53 min</span></div>
+<h1 id="article-title"><em>LLM Pre-training</em>: From Data Curation to Mid-Training and Beyond</h1><div class="preview-reading"><time datetime="2026-12-12">2026-12-12</time> · <span style="display:inline-block">Estimated reading time: 53 min</span></div>
 <p>NVIDIA nearly doubled the sampling weight of math in the last phase of Nemotron 3 Nano’s main training run. By then, the model had already seen <strong>89%</strong> of the tokens labeled <code>math</code>. How can both be true?</p><div class="hero-actions"><a href="#mixture-lab">Explore data mixtures ↓</a>
 <a href="#packing-lab">Inspect a batch ↓</a>
 <a href="#scaling-lab">Scaling laws ↓</a>

@@ -1,10 +1,10 @@
 # LLM Pre-training: From Data Curation to Mid-Training and Beyond
 
-2026-11-22 · Updated 2026-12-12 · [Interactive article](https://twist-shan.github.io/posts/2026/11/pre-training/)
+2026-12-12 · [Interactive article](https://twist-shan.github.io/posts/2026/12/pre-training/)
 
 NVIDIA nearly doubled the sampling weight of math in the last phase of Nemotron 3 Nano’s main training run. By then, the model had already seen **89%** of the tokens labeled `math`. How can both be true?
 
-[Companion Python](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_recipe.py)
+[Companion Python](https://twist-shan.github.io/posts/2026/12/pre-training/pretraining_recipe.py)
 
 > Sections 1–7 follow the data from raw pages to the sampler. Sections 8–10 trace a batch through an update, use scaling laws to plan a run, and diagnose changes in loss. Sections 11–16 look at what teams change after the first few trillion tokens, with Marin’s training logs as a running example.
 
@@ -30,7 +30,7 @@ Of the 1,691.5B tokens labeled `math`, **1,504B / 1,691.5B ≈ 88.9%** came from
 
 Now compare `math` with `stem-sft`. Both shares nearly double, but the latter starts from a much larger base. The `code` share stays at 14% in both phases, while `code-sft` rises from 3.3% to 6.7%. Combining the two would hide which kind of practice increased.
 
-[All 15 source weights and token counts](https://twist-shan.github.io/posts/2026/11/pre-training/#nano-ledger)
+[All 15 source weights and token counts](https://twist-shan.github.io/posts/2026/12/pre-training/#nano-ledger)
 
 ### From documents to prediction targets
 
@@ -142,7 +142,7 @@ For evaluation overlap, Marin used a separate rule. Slide a 13-word window throu
 
 Try changing a single word near the middle of the question, then one near the beginning. Count how many overlapping windows include the edited word.
 
-[Inspect the six overlapping windows](https://twist-shan.github.io/posts/2026/11/pre-training/#overlap-lab)
+[Inspect the six overlapping windows](https://twist-shan.github.io/posts/2026/12/pre-training/#overlap-lab)
 
 In the [November Mochi checkpoint release](https://marin.community/blog/2026/11/17/marin-mochi-pretraining-checkpoints/), the team reported benchmark leakage that the original checks had missed. The version of the corpus matters here. A scan run before a new batch of synthetic material arrives says little about the overlap in that batch. Section 13 follows a case where even the on-disk cache changed the answer.
 
@@ -182,9 +182,9 @@ Both plans use 920M web tokens. Moving **24M math tokens** from the first stage 
 
 Set both sliders to 8% to recover the first row. Next, try 0% and 40%. Where do the same 80M math tokens fall now?
 
-[Try the two-stage mixture calculator](https://twist-shan.github.io/posts/2026/11/pre-training/#mixture-lab)
+[Try the two-stage mixture calculator](https://twist-shan.github.io/posts/2026/12/pre-training/#mixture-lab)
 
-The [companion script](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_recipe.py) expresses the same plan in a few lines. Counts below use millions of tokens throughout.
+The [companion script](https://twist-shan.github.io/posts/2026/12/pre-training/pretraining_recipe.py) expresses the same plan in a few lines. Counts below use millions of tokens throughout.
 
 ```python
 from pretraining_recipe import plan_mixture
@@ -287,7 +287,7 @@ There are two independent decisions here. At position 3, **the attention mask** 
 
 In the diagram, select `<eos>` at position 2 and toggle the boundary loss. Then select `Birds` and toggle attention across documents. A pipeline that puts a separate beginning token before `Birds` can use that new position to teach the first word.
 
-[Inspect the attention and loss masks](https://twist-shan.github.io/posts/2026/11/pre-training/#packing-lab)
+[Inspect the attention and loss masks](https://twist-shan.github.io/posts/2026/12/pre-training/#packing-lab)
 
 [DeepSeek-V3](https://arxiv.org/pdf/2412.19437#page=22) packed documents and allowed attention across samples. [DeepSeek-V4](https://arxiv.org/pdf/2606.19348#page=24) kept document packing and turned on sample-level attention masking. In the diagram, that changes what position 3 sees. Position 2’s loss is a separate configuration choice.
 
@@ -338,7 +338,7 @@ An **IsoFLOP** curve compares runs with the same total training compute. Train s
 
 Start at 10²¹ FLOPs and zoom in. The runs at about **49.2B and 64.4B tokens** reach validation losses of 0.7364 and 0.7363. That is 31% more tokens for a loss difference of about 0.0001. Both cost the same because the longer run trains a smaller model. Zoom out and change the budget to see how the low point moves.
 
-[Compare all ten budgets](https://twist-shan.github.io/posts/2026/11/pre-training/#scaling-lab) · [Measurements from Figure 2](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_llama3.csv)
+[Compare all ten budgets](https://twist-shan.github.io/posts/2026/12/pre-training/#scaling-lab) · [Measurements from Figure 2](https://twist-shan.github.io/posts/2026/12/pre-training/pretraining_llama3.csv)
 
 The best **observed** loss in that sweep came at about 64.4B tokens. Meta fit a quadratic to all twelve measurements. Its **estimated** minimum lands at about 54.6B tokens, between runs. If the best dot sits at the very edge of a sweep, I’d run one more size on that side before fitting.
 
@@ -369,7 +369,7 @@ Why did the estimates change so much from Kaplan to Chinchilla? [Porian et al.](
 
 How sensitive is a forecast over that distance? Take the fitted minimum of the last sweep alone, about 238B tokens at 10²² FLOPs. With a token exponent of 0.50, multiply 238B by the square root of 3,800 to get **14.7T tokens**. Move the exponent to 0.55 and the estimate becomes **22.2T**. This calculation fixes one point to isolate the effect of the slope. Meta estimated both the slope and the starting level from all ten budgets.
 
-[Change the token exponent](https://twist-shan.github.io/posts/2026/11/pre-training/#forecast-lab)
+[Change the token exponent](https://twist-shan.github.io/posts/2026/12/pre-training/#forecast-lab)
 
 ### From validation loss to task accuracy
 
@@ -407,7 +407,7 @@ A loss spike is easy to see. A data error can be harder to recognize because a m
 
 Imagine changing the math share from 5% to 20%. The model’s mean losses on web and math stay at 2 and 4. The training average jumps from **2.1 to 2.4** with the weights frozen. Recompute both checkpoints on the original mixture and the apparent regression disappears.
 
-[Reweight the two losses](https://twist-shan.github.io/posts/2026/11/pre-training/#loss-lab)
+[Reweight the two losses](https://twist-shan.github.io/posts/2026/12/pre-training/#loss-lab)
 
 | Observation | First check |
 | --- | --- |
@@ -569,7 +569,7 @@ A second anomaly appeared near step 190,000. Training loss shifted and stayed th
 
 Select an event to inspect its training configuration. Follow both branches from the checkpoint at step 160,000.
 
-[Follow the Bison and Mantis branches](https://twist-shan.github.io/posts/2026/11/pre-training/#marin-branches)
+[Follow the Bison and Mantis branches](https://twist-shan.github.io/posts/2026/12/pre-training/#marin-branches)
 
 Mantis returned to the same checkpoint, switched to a Feistel shuffle, replaced part of the math mixture, and added filtered Python at step 174,000. The optimizer schedule stayed fixed. The [released 32B base model](https://huggingface.co/marin-community/marin-32b-base) comes from this second branch. The two branches compare complete recipes. Separating the shuffle effect would require another branch that changes just the permutation.
 
@@ -696,4 +696,4 @@ I’d start two continuations from the 23.5T checkpoint and give each 1.5T token
 - **To plan a scaling study**, read [Chinchilla, Figure 3 and Table 2](https://arxiv.org/pdf/2203.15556#page=6) alongside [Llama 3, Figures 2–4](https://arxiv.org/pdf/2407.21783#page=8). Follow one budget to its lowest measured loss, then separate the predicted token count from the forecast of downstream accuracy.
 - **To read an industrial recipe**, put [Llama 3, Section 3](https://arxiv.org/pdf/2407.21783#page=5), [Qwen3, Section 3](https://arxiv.org/pdf/2505.09388#page=4), and [Nemotron 3 Nano, Figure 3](https://arxiv.org/pdf/2512.20848#page=9) side by side. Try to reconstruct the cumulative tokens per source and mark every quantity the reports leave unspecified.
 - **To follow a decision through training**, read the [Marin 8B trial history](https://marin.community/blog/2025/05/19/marin-8b-retro/) before the [32B restart](https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/). Finish with the [Delphi analysis](https://storage.googleapis.com/marin-public/ahmad/delphi-midtraining/2026.07.01/index.html) for a case where changing the validation set changed the apparent scaling result.
-- **To implement the examples**, save [the companion script](https://twist-shan.github.io/posts/2026/11/pre-training/pretraining_recipe.py) and run `python pretraining_recipe.py` with Python 3.9 or later. It uses the standard library. Try setting both math shares to 8%, change the two document-boundary switches separately, and reproduce the compute and extrapolation examples in Section 9.
+- **To implement the examples**, save [the companion script](https://twist-shan.github.io/posts/2026/12/pre-training/pretraining_recipe.py) and run `python pretraining_recipe.py` with Python 3.9 or later. It uses the standard library. Try setting both math shares to 8%, change the two document-boundary switches separately, and reproduce the compute and extrapolation examples in Section 9.
