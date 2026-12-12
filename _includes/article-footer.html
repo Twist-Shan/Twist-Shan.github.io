@@ -1,0 +1,14 @@
+<footer class="article-footer">
+  <nav aria-label="Article navigation">
+    <a href="{{ '/blog/' | relative_url }}">← All posts</a>
+    <a href="{{ '/' | relative_url }}">Home</a>
+    {% if include.resource %}<a href="{{ include.resource }}" target="_blank" rel="noopener noreferrer">{{ include.label }} ↗</a>{% endif %}
+    <a href="#top">Back to top ↑</a>
+  </nav>
+  {% if include.licenses %}
+  <details>
+    <summary>Credits &amp; licenses</summary>
+    <p>{{ include.licenses }}</p>
+  </details>
+  {% endif %}
+</footer>
