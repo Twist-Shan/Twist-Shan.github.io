@@ -114,3 +114,14 @@ html[data-theme=dark] .interest-card{background:color-mix(in srgb,var(--tile-col
 
 /* Research navigation belongs naturally within the introduction. */
 .bio-research-link{color:var(--accent);text-decoration:none}.bio-research-link:hover,.bio-research-link:focus-visible{text-decoration:underline;text-underline-offset:3px}
+
+.post-row .post-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+}
+.post-meta .post-disclosure {
+  margin-left: auto;
+  text-align: right;
+}
