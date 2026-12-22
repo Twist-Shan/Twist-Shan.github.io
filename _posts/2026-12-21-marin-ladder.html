@@ -1,0 +1,409 @@
+---
+layout: standalone
+title: "Logistics of the Marin Ladder"
+date: 2026-12-21 12:00:00 +0800
+permalink: /posts/2026/12/marin-ladder/
+blog_category: notes
+human_written_notes: true
+tags: [LLM, Pre-training, Scaling laws]
+excerpt: "What goes into one point on a scaling curve? Reading notes on how Marin chooses the model size and training budget for a run, then predicts its final loss."
+reading_minutes: 12
+comments: false
+share: false
+related: false
+sitemap: true
+---
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="/favicon.ico?v=ls-serif-1" rel="icon" sizes="16x16 32x32 48x48 64x64">
+<link href="/images/favicon.svg?v=ls-serif-1" rel="icon" sizes="any" type="image/svg+xml">
+<link href="/images/apple-touch-icon-180x180.png?v=ls-serif-1" rel="apple-touch-icon" sizes="180x180">
+<link rel="canonical" href="{{ page.url | absolute_url }}">
+<title>{{ page.title }} — Liang (Twist) Shan</title>
+<meta name="description" content="{{ page.excerpt | escape }}">
+<meta name="author" content="Liang (Twist) Shan">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#faf9f5">
+<meta property="og:type" content="article">
+<meta property="og:url" content="{{ page.url | absolute_url }}">
+<meta property="og:title" content="{{ page.title }}">
+<meta property="og:description" content="{{ page.excerpt | escape }}">
+<meta property="article:published_time" content="{{ page.date | date_to_xmlschema }}">
+<meta name="twitter:card" content="summary">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('quiet-theme')||localStorage.getItem('liang-theme')||'light'}catch(e){}</script>
+<link href="/assets/css/studio.css" rel="stylesheet">
+<link href="./ladder.css" rel="stylesheet">
+<link href="/assets/css/article.css" rel="stylesheet">
+</head>
+<body data-article="marin-ladder" id="top">
+<a class="skip-link" href="#main">Skip to the article</a>
+<div class="preview-article-nav"><a href="/blog/">← All posts</a>
+<button type="button" class="article-theme-toggle" id="theme" aria-label="Switch theme">☼</button></div>
+<nav class="preview-toc" aria-label="Article contents"><strong>ON THIS PAGE</strong>
+<button class="toc-toggle" type="button" aria-controls="contents" aria-expanded="false">ON THIS PAGE<span></span></button>
+<div id="contents" class="items">
+<a href="#pipeline">1.1 Pipeline overview</a>
+<a href="#data">1.2 Data preparation</a>
+<a href="#recipe">1.3 Establishing a baseline recipe</a>
+<a href="#tuning">1.4 Hyperparameter tuning</a>
+<a href="#isoflop">1.5 IsoFLOP sweeps</a>
+<a href="#fitting">1.6 Scaling law fitting</a>
+<a href="#ladder">1.7 Scaling ladder</a>
+<a href="#ablation">1.8 Ablation study</a>
+<a href="#hero-run">1.9 Hero run</a>
+</div></nav>
+<main id="main">
+<header class="unified-hero">
+<p class="hero-eyebrow"><span aria-hidden="true"></span>LLM pre-training · Reading notes</p>
+<h1 id="article-title">Logistics of the <em>Marin Ladder</em></h1>
+<div class="preview-reading"><time datetime="{{ page.date | date: '%Y-%m-%d' }}">{{ page.date | date: '%Y-%m-%d' }}</time> · <span>Estimated reading time: {{ page.reading_minutes }} min</span></div>
+<p>How well can small training runs predict the loss of a much larger model?</p>
+</header>
+<article class="article-prose">
+<section class="article-section">
+<h2 id="pipeline"><span>1.1</span> Pipeline overview</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">Marin’s data pipeline</a>
+<a href="https://marin.community/blog/2026/05/11/delphi/">The Delphi scaling ladder</a>
+<a href="https://marin.community/blog/2026/11/09/marin-535b-architecture/">Marin 535B-A23B</a></div></div>
+<p>In <a href="https://marin.community/blog/2026/05/11/delphi/">Delphi</a>, Marin predicted the final loss of a 25B-parameter model to within 0.2%, extrapolating about 300× beyond the largest compute budget in the fit. What interested me most was how much work goes into a single point on the curve.</p>
+<div class="overview">
+<ol class="steps">
+<li>Data cleaning &amp; deduplication, data mixture selection</li>
+<li>Reference model &amp; baseline recipe</li>
+<li>Hyperparameter tuning &amp; hyperparameter scaling rules</li>
+<li>Architecture &amp; optimizer</li>
+<li>IsoFLOP sweeps</li>
+<li>Scaling law fitting</li>
+<li>Scaling ladder &amp; extrapolation</li>
+<li>Hero run</li>
+</ol>
+<figure class="sketch" aria-label="The Delphi scaling ladder">
+<svg viewBox="0 0 400 269" role="img" aria-labelledby="delphi-title delphi-desc">
+<title id="delphi-title">Delphi · AdamH</title>
+<desc id="delphi-desc">In Marin’s Delphi ladder, seven fitted loss minima fall from 3.586 to 2.883 as compute increases from 3 × 10¹⁸ to 3 × 10²⁰ FLOPs. Three held-out runs reach 2.758, 2.531 and 2.355.</desc>
+<text x="12" y="20" class="axis-title">Loss</text>
+<text x="385" y="20" text-anchor="end" class="axis-title">Delphi · AdamH</text>
+<path class="guide" d="M42 41H384"/><text x="33" y="45" text-anchor="end">3.6</text>
+<path class="guide" d="M42 96.2H384"/><text x="33" y="100.2" text-anchor="end">3.2</text>
+<path class="guide" d="M42 151.4H384"/><text x="33" y="155.4" text-anchor="end">2.8</text>
+<path class="guide" d="M42 206.6H384"/><text x="33" y="210.6" text-anchor="end">2.4</text>
+<text x="87.2" y="238" text-anchor="middle">10¹⁹</text>
+<text x="158.4" y="238" text-anchor="middle">10²⁰</text>
+<text x="229.6" y="238" text-anchor="middle">10²¹</text>
+<text x="300.8" y="238" text-anchor="middle">10²²</text>
+<text x="372" y="238" text-anchor="middle">10²³</text>
+<text x="210" y="260" text-anchor="middle">Compute (FLOPs, log scale)</text>
+<path class="split" d="M211 33V219"/>
+<polyline class="trace" points="50,42.9 84,70.6 105.4,86.5 121.2,96.9 155.2,118.1 176.6,131.2 192.4,140"/>
+<polyline class="trace future" points="192.4,140 229.6,157.2 300.8,188.6 372,212.9"/>
+<circle class="knot" cx="50" cy="42.9" r="4.6"/>
+<circle class="knot" cx="84" cy="70.6" r="4.6"/>
+<circle class="knot" cx="105.4" cy="86.5" r="4.6"/>
+<circle class="knot" cx="121.2" cy="96.9" r="4.6"/>
+<circle class="knot" cx="155.2" cy="118.1" r="4.6"/>
+<circle class="knot" cx="176.6" cy="131.2" r="4.6"/>
+<circle class="knot" cx="192.4" cy="140" r="4.6"/>
+<path class="gem" d="M229.6 157.2m0 -6 6 6 -6 6 -6 -6z"/>
+<path class="gem" d="M300.8 188.6m0 -6 6 6 -6 6 -6 -6z"/>
+<path class="gem" d="M372 212.9m0 -6 6 6 -6 6 -6 -6z"/>
+<g class="ink-note">
+<text x="48" y="170" transform="rotate(-6 48 170)">7 optima</text>
+<path d="M83 141Q85 118 117 107m-11 -2 12 2 -7 9"/>
+</g>
+<g class="ink-note second">
+<text x="245" y="89" transform="rotate(-5 245 89)">3 held out</text>
+<path d="M292 98Q317 115 308 157m-7 -10 7 11 9 -10"/>
+</g></svg>
+<figcaption><strong>Fig. 1.</strong> Each circle is the estimated minimum loss at one compute budget. Diamonds are held-out runs (default seed). Lines connect points as a visual guide. Redrawn from <a href="https://huggingface.co/datasets/marin-community/delphi-blog-data">Marin’s Delphi data</a>.</figcaption>
+</figure>
+</div>
+<p>Each circle in Fig. 1 summarizes several runs at the same compute budget. Larger models see fewer tokens. Fitting a curve through these runs gives an estimate of <em>which model size to train</em>. The loss at its minimum becomes one point on a second curve, used to predict <em>how well that model will do</em>.</p>
+<p>These notes follow those two questions from data preparation to the largest run, the <a href="#hero-run"><em>hero run</em></a>. I’ll draw examples from both Delphi’s dense models and Marin’s mixture-of-experts (MoE) models.</p>
+</section>
+
+<section class="article-section">
+<h2 id="data"><span>1.2</span> Data preparation</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://arxiv.org/abs/2406.11794">DataComp-LM</a>
+<a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">Marin’s data pipeline</a>
+<a href="https://www.pinecone.io/learn/series/faiss/locality-sensitive-hashing/">MinHash &amp; LSH</a>
+<a href="https://huggingfacefw-blogpost-fineweb-v1.static.hf.space/">FineWeb</a>
+<a href="https://huggingface.co/datasets/marin-community/grug-moe-mix-swarm/tree/ef2f38fee994b5f8997b8f22a83a649a00b2d7b9/registry/v1/swarms/h100-d512-from10pct-store-4d2e363d">Marin’s mixture runs</a>
+<a href="https://github.com/marin-community/marin/blob/b50c5e9879298b2e189142333480770c747a3fe6/experiments/datakit/mixprior/README.md#quadratic-exposure-gp">MixPrior</a></div></div>
+<p>With a fixed budget of <var>D</var> tokens, the effect of adding a new data source depends on what it replaces.</p>
+<p>In DataComp-LM, <a href="https://arxiv.org/pdf/2406.11794#page=9">Li et al. (2024, Table 6)</a> replaced a third of the web data with a mixture of books, Wikipedia, Stack Exchange, arXiv and GitHub. At the 1B-1× scale, the same substitution improved the Core score for models trained on C4 from 23.7 to 25.9 and reduced it for those trained on DCLM-Baseline from 31.1 to 29.9.</p>
+<h3>From raw documents to tokens</h3>
+<p>After normalization and filtering, <a href="https://marin.community/blog/2026/09/11/marin-data-pipeline-overview/">Marin’s data pipeline</a> checks for two kinds of overlap.</p>
+<ul>
+<li><strong>Within the corpus.</strong> Changing a date in a footer is enough to fool exact deduplication. Marin uses MinHash on overlapping five-word windows and locality-sensitive hashing to find likely copies for further comparison.</li>
+<li><strong>With the evaluation set.</strong> Marin drops a document if at least half the eligible 13-word windows in any paragraph match the evaluation set.</li>
+</ul>
+<p>Files are split before offline tokenization and packing. At document boundaries, the attention mask determines whether a token can attend to the preceding document. The loss mask determines whether predicting the first token of the new document contributes to the loss.</p>
+<h3>Data mixture and repetition</h3>
+<p>Marin has 40 topics × 5 quality levels, i.e., 200 buckets. With <strong>proportional sampling</strong>, a bucket containing 2% of all tokens gets 2% of the budget. Every bucket is read equally often on average.</p>
+<p>More generally, let <var>V<sub>i</sub></var> be the number of tokens available in bucket <var>i</var>. If its sampling weight in phase <var>s</var> is <var>w<sub>si</sub></var> and the phase lasts <var>D<sub>s</sub></var> tokens, the expected number of passes is</p>
+<div class="eq"><math display="block"><msub><mi>r</mi><mrow><mi>s</mi><mi>i</mi></mrow></msub><mo>=</mo><mfrac><mrow><msub><mi>D</mi><mi>s</mi></msub><msub><mi>w</mi><mrow><mi>s</mi><mi>i</mi></mrow></msub></mrow><msub><mi>V</mi><mi>i</mi></msub></mfrac><mo>.</mo></math></div>
+<p>Allocating 40% of a 100M-token budget to a 20M-token math corpus gives two passes. At 10M tokens, the same 40% gives only 0.2 passes. To preserve repetition rates on smaller models, <mark>remember to shrink the budget and every pool by the same factor</mark>.</p>
+<p>The timing matters too. Marin’s <a href="https://huggingface.co/datasets/marin-community/grug-moe-mix-swarm/tree/ef2f38fee994b5f8997b8f22a83a649a00b2d7b9/registry/v1/swarms/h100-d512-from10pct-store-4d2e363d">d512 snapshot</a> records 857 mixtures across 872 runs from a common 10% checkpoint. Each mixture assigns separate weights to the main phase (10–80%) and cooldown (80–100%), allowing the same tokens to be sampled earlier or later.</p>
+<p><a href="https://github.com/marin-community/marin/blob/b50c5e9879298b2e189142333480770c747a3fe6/experiments/datakit/mixprior/README.md#quadratic-exposure-gp">MixPrior</a> helps search over these 400 weights. It standardizes each task’s bits per byte (BPB, lower is better) relative to proportional sampling. The resulting score rewards gains on target tasks and penalizes regressions across all tracked tasks. The predicted score is</p>
+<div class="eq">
+<math display="block"><mover><mi>y</mi><mo>^</mo></mover><mo>=</mo><mi>c</mi><mo>−</mo><munder><mo>∑</mo><mi>s</mi></munder><msub><mi>b</mi><mi>s</mi></msub><munder><mo>∑</mo><mi>i</mi></munder><msub><mi>a</mi><mi>i</mi></msub><msubsup><mi>r</mi><mrow><mi>s</mi><mi>i</mi></mrow><mn>2</mn></msubsup><mo>+</mo><mi>g</mi><mo>(</mo><mi>x</mi><mo>)</mo><mo>.</mo></math>
+</div>
+<p>Here <var>c</var> is a constant, <var>b<sub>s</sub> &gt; 0</var> controls the repetition penalty and <var>a<sub>i</sub></var> is the fraction of available tokens in bucket <var>i</var>.</p>
+<p>Why square the number of passes? The weighted average is always the phase budget divided by the corpus size. The average of the squares equals the square of the average <em>plus the variance</em>. Only the variance changes as the slider in Fig. 2 moves.</p>
+<figure class="unified-media" id="passes">
+<div class="fig-title"><strong>How many passes?</strong><span>Toy example · 100M tokens</span></div>
+<div class="mix-grid">
+<div>
+<div class="control"><label for="math-share">Math share of the budget</label><output for="math-share" id="pct">40%</output></div>
+<input type="range" id="math-share" min="0" max="100" step="1" value="40" disabled>
+<div class="mix-row"><span>Math · 20M available</span><b id="math-passes">2.00 passes</b></div>
+<div class="strip" aria-hidden="true"><i id="math-bar" style="width:40%"></i></div>
+<div class="mix-row"><span>Web · 80M available</span><b id="web-passes">0.75 passes</b></div>
+<div class="strip web" aria-hidden="true"><i id="web-bar" style="width:60%"></i></div>
+</div>
+<div class="squared">
+<svg viewBox="0 0 260 156" role="img" aria-label="The sum of weighted squared passes is smallest at 20% math, when both buckets are read once.">
+<text x="12" y="16" class="axis-title">Σ aᵢ rᵢ²</text>
+<path class="guide" d="M28 27H240M28 123H240M28 75H240"/>
+<text x="10" y="31">5</text><text x="10" y="79">3</text><text x="10" y="127">1</text>
+<path class="trace" d="M28 117Q134 147 240 27"/>
+<path class="split" d="M70.4 123V65"/>
+<text x="70.4" y="55" text-anchor="middle">1 pass each</text>
+<text x="28" y="146" text-anchor="middle">0%</text><text x="70.4" y="146" text-anchor="middle">20%</text>
+<text x="240" y="146" text-anchor="middle">100%</text><text x="155" y="146" text-anchor="middle">Math share</text>
+<circle id="position" class="gem" cx="112.8" cy="117" r="5"/>
+</svg>
+<div class="mix-row"><button type="button" id="proportional" disabled>Proportional ↺</button><output id="penalty" for="math-share">Σ aᵢ rᵢ² = 1.25</output></div>
+</div>
+</div>
+<figcaption><strong>Fig. 2.</strong> Two hypothetical buckets. Each full segment represents one pass. With 40% of tokens allocated to math, the math and web buckets get 2 and 0.75 passes respectively. The curve shows the weighted mean of squared passes.</figcaption>
+</figure>
+<p>Why oversample then? The vector <var>x</var> summarizes each phase’s content, weighted by exposure and squared exposure. A Gaussian process <var>g(x)</var> learns how much the content helps, which can outweigh the repetition penalty. The prediction and its uncertainty help select the next mix. Marin then checks the selected mix against the baseline on larger models.</p>
+</section>
+
+<section class="article-section">
+<h2 id="recipe"><span>1.3</span> Establishing a baseline recipe</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://github.com/marin-community/marin/blob/main/docs/recipes/add_scaling_heuristic.md#recipe-add-a-scaling-heuristic">Add a scaling heuristic</a>
+<a href="https://marin.community/blog/2026/05/11/delphi/">Delphi</a>
+<a href="https://marin.community/blog/2026/06/03/pretraining-speedup/">Pretraining efficiency</a>
+<a href="https://github.com/google/vizier">Google Vizier</a></div></div>
+<p>A <strong>reference model</strong> should be small enough to retune. <a href="https://github.com/marin-community/marin/blob/main/docs/recipes/add_scaling_heuristic.md#recipe-add-a-scaling-heuristic">Marin’s guide</a> suggests 130M parameters and 2.5B tokens, roughly 20 tokens per parameter. The part I find interesting is how the recipe changes with scale.</p>
+<p>In <a href="https://github.com/marin-community/marin/blob/e7106a0e1735dd2604c5df2fe5ba0703a822b3af/experiments/references/completed_adamh.py#L162-L195">Delphi’s dense AdamH recipe</a>, for example, the hidden dimension <var>H</var> determines the number of layers <var>L</var>, the number of attention heads and the feed-forward dimension.</p>
+<div class="eq">
+<math display="block"><mi>L</mi><mo>≈</mo><mfrac><mi>H</mi><mrow><mn>64</mn><mo>+</mo><mn>4</mn><mspace width="0.14em"/><msub><mi>log</mi><mn>2</mn></msub><mspace width="0.14em"/><mi>H</mi><mo>−</mo><mn>9</mn></mrow></mfrac><mo>,</mo></math>
+<math display="block"><msub><mi>n</mi><mtext>heads</mtext></msub><mo>=</mo><mfrac><mi>H</mi><mn>128</mn></mfrac><mo>,</mo></math>
+<math display="block"><msub><mi>d</mi><mtext>ff</mtext></msub><mo>=</mo><mn>4</mn><mi>H</mi><mo>.</mo></math>
+</div>
+<p>At <var>H = 512</var> this gives 6 layers after rounding, 4 heads and a feed-forward dimension of 2,048. So even a one-dimensional sweep over width compares models of different depths.</p>
+<p><strong>Learning rate transfer.</strong> In the first Delphi recipe, the peak learning rate (LR) scaled with batch size and width. The seven small budgets gave a clean fit. At 10²² FLOPs the loss missed the forecast by 2.5%, and at 10²³ FLOPs training diverged.</p>
+<p>One detail in <a href="https://marin.community/blog/2026/05/11/delphi/">Held (2026)</a> helped me understand what might have gone wrong. To keep the step count roughly constant, longer runs used larger batches. This also pushed the peak LR up. The revised recipe lowered the LR for longer runs at a given batch size. Marin also switched from Cautious AdamC to AdamH and retuned with Vizier, so it’s hard to isolate which change mattered most.</p>
+<p>Why should token count matter at a given width? In a separate MoE study, Marin swept the Adam LR at width 768. As training gets longer, the minimum of the loss curve shifts to the left (Fig. 3).</p>
+<figure class="original strip-plot">
+<div class="plot-frame"><a class="plot-link" href="https://marin.community/assets/openathena/assets/images/blog/pretraining-speedup/lr-bpb-grid.png" target="_blank" rel="noopener" aria-label="Enlarge Adam learning rate at five token budgets" data-title="Adam learning rate at five token budgets"><img src="./lr-bpb-grid.png" width="1928" height="326" alt="At width 768, the minimum of each BPB curve moves toward a lower learning rate as the token budget grows." decoding="async" loading="lazy"></a></div>
+<figcaption><span><strong>Fig. 3.</strong> The vertical lines mark the fitted minima. The vertical scale changes across panels. <a href="https://marin.community/blog/2026/06/03/pretraining-speedup/">Marin, original Fig. 1</a>.</span><button type="button" hidden>Enlarge ↗</button></figcaption>
+</figure>
+<p>The <strong>regret</strong> of an LR rule is the loss at its proposed LR minus the best loss in the sweep. Notice the curvature in Fig. 3. Near a flat minimum, even a large error in the LR can incur little regret.</p>
+</section>
+
+<section class="article-section">
+<h2 id="tuning"><span>1.4</span> Hyperparameter tuning</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://github.com/marin-community/marin/issues/4225">#4225 · LR and cooldown</a>
+<a href="https://github.com/marin-community/marin/issues/5951">#5951 · MuonH scaling</a></div></div>
+<p>Tuning the LR, schedule, batch size, weight decay, momentum, warmup, clipping and initialization jointly gets expensive quickly. Here are two ways to simplify the search.</p>
+<p><strong>Coupling the peak LR and its schedule.</strong> In <a href="https://github.com/marin-community/marin/issues/4225#issuecomment-4155765498">Marin’s d512 runs</a> at 10¹⁸ FLOPs, replacing a 20% cooldown with linear decay made C4-en BPB worse at the original peak LRs. Raising the shared peak reversed the comparison. Allowing separate peaks for the AdamH and Adam parameter groups (0.013 and 0.003) improved BPB further.</p>
+<p>A question I had here was whether the <em>ratio</em> of the two LRs would transfer. At width 2,048, Marin’s best pair was about 0.010 and 0.0023, again close to 13/3. If the ratio holds, a two-dimensional search becomes a one-dimensional sweep.</p>
+<p><strong>Fitting an LR scaling rule.</strong> For the MuonH group in the <a href="https://github.com/marin-community/marin/issues/5951#issuecomment-4549326686">May MoE recipe</a>, Marin fits loss against log LR with a quadratic at each width <var>d</var> and token budget <var>D</var>. Each minimum gives one point in Fig. 4. Fitting a power law across points after normalizing by the square root of batch size <var>B</var> gives</p>
+<div class="eq">
+<math display="block"><msubsup><mi>η</mi><mtext>MuonH</mtext><mo>∗</mo></msubsup><mo>=</mo><mn>18.31</mn><msup><mi>D</mi><mrow><mo>−</mo><mn>0.395</mn></mrow></msup><msup><mi>d</mi><mrow><mo>−</mo><mn>0.150</mn></mrow></msup><msup><mi>B</mi><mn>0.5</mn></msup></math>
+</div>
+<p>Here <var>B</var> counts 4,096-token sequences per step. Substituting tokens per step would inflate the predicted LR by √4,096 = 64.</p>
+<figure class="original">
+<div class="plot-frame"><a class="plot-link" href="https://github.com/user-attachments/assets/7b96e5e7-f848-4641-80d2-7f869ef686bb" target="_blank" rel="noopener" aria-label="Enlarge MuonH learning rate after batch normalization" data-title="MuonH learning rate after batch normalization"><img src="./muonh-lr.png" width="960" height="660" alt="Optimal MuonH learning rate falls with token count at all four widths. Each dot is the estimated optimum for one width and budget." decoding="async" loading="lazy"></a></div>
+<figcaption><span><strong>Fig. 4.</strong> Optimal MuonH LR at 17 combinations of width and token budget, rescaled to a batch of 32 sequences. The <a href="https://github.com/marin-community/marin/issues/5951#issuecomment-4550305186">earlier plot</a> omitted this normalization and exaggerated the effect of width. <a href="https://github.com/marin-community/marin/issues/5951#issuecomment-4627127660">Marin #5951, corrected plot</a>.</span><button type="button" hidden>Enlarge ↗</button></figcaption>
+</figure>
+<p>There was an actual <a href="https://github.com/marin-community/marin/issues/5951#issuecomment-4549326686">bug in the first fit</a>, too. The script used <var>4d</var> for the experts’ intermediate dimension instead of roughly <var>d/2</var>. That inflated the active parameter count and, in turn, the inferred token count by about 4×. The apparent need to raise the LR by 60–70% disappeared once Marin corrected the count. The equation above uses the corrected fit.</p>
+</section>
+
+<section class="article-section">
+<h2 id="isoflop"><span>1.5</span> IsoFLOP sweeps</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://arxiv.org/abs/2203.15556">Chinchilla, §3.2</a>
+<a href="https://github.com/marin-community/marin/issues/6074">#6074 · MoE IsoFLOP sweeps</a></div></div>
+<p>At fixed compute, is it better to train a smaller model for longer or a larger one on fewer tokens? An <strong>IsoFLOP sweep</strong> varies model size at a fixed compute budget <var>C</var> (<a href="https://arxiv.org/abs/2203.15556">Hoffmann et al., 2022, §3.2</a>). An LR rule like the one above avoids a separate LR sweep for each model.</p>
+<p>For a dense Transformer with <var>N</var> parameters trained on <var>D</var> tokens, <var>C ≈ 6ND</var>. Doubling the parameter count roughly halves the number of tokens. In <a href="https://github.com/marin-community/marin/issues/6074">Marin’s MoE sweep</a>, each token activates only four routed experts and a shared expert. It’s more convenient to count the forward FLOPs per token directly.</p>
+<div class="eq"><math display="block"><mi>C</mi><mo>=</mo><mn>3</mn><msub><mi>F</mi><mtext>forward</mtext></msub><mi>D</mi><mo>.</mo></math></div>
+<p>The forward pass includes the active experts, router, attention projections, attention scores and value aggregation. The last two depend on context length. The backward pass costs roughly twice as much, hence the factor of three.</p>
+<p>The recipe maps width <var>d</var> to a model shape. That fixes the FLOPs per token and, given <var>C</var>, the number of training tokens.</p>
+<figure class="unified-media" id="sweep">
+<div class="fig-title"><strong>Which width?</strong><span>Marin · May MoE · MuonH</span></div>
+<div class="picker" role="group" aria-label="Training compute in FLOPs">
+<button type="button" aria-pressed="false" disabled>10¹⁸</button><button type="button" aria-pressed="false" disabled>3 × 10¹⁸</button><button type="button" aria-pressed="true" disabled>10¹⁹</button><button type="button" aria-pressed="false" disabled>3 × 10¹⁹</button>
+<span>FLOPs</span>
+</div>
+<div class="sweep-grid">
+<svg viewBox="0 0 407 266" role="img" aria-labelledby="sweep-title sweep-desc">
+<title id="sweep-title">Marin’s MoE sweep of Paloma macro loss against hidden dimension</title>
+<desc id="sweep-desc">The fitted optimal width rises from 603 to 1,230 across the four budgets. The points, losses and optima are listed below the plot.</desc>
+<text x="8" y="16" class="axis-title">Paloma macro loss</text>
+<path class="guide" d="M43 33H390"/><text x="34" y="37" text-anchor="end">3.5</text>
+<path class="guide" d="M43 62.2H390"/><text x="34" y="66.2" text-anchor="end">3.4</text>
+<path class="guide" d="M43 91.4H390"/><text x="34" y="95.4" text-anchor="end">3.3</text>
+<path class="guide" d="M43 120.6H390"/><text x="34" y="124.6" text-anchor="end">3.2</text>
+<path class="guide" d="M43 149.8H390"/><text x="34" y="153.8" text-anchor="end">3.1</text>
+<path class="guide" d="M43 179H390"/><text x="34" y="183" text-anchor="end">3.0</text>
+<path class="guide" d="M43 208.2H390"/><text x="34" y="212.2" text-anchor="end">2.9</text>
+<text x="54" y="234" text-anchor="middle">512</text>
+<text x="196.49" y="234" text-anchor="middle">768</text>
+<text x="297.58" y="234" text-anchor="middle">1024</text>
+<text x="376" y="234" text-anchor="middle">1280</text>
+<g class="bowl">
+<path class="trace" d="M54 64.44 Q175.79 74.78 297.58 41.42"/>
+<circle class="knot" cx="54" cy="64.44" r="4.4"><title>d512 · 3.3923</title></circle>
+<circle class="knot" cx="196.49" cy="61.58" r="4.4"><title>d768 · 3.4021</title></circle>
+<circle class="knot" cx="297.58" cy="41.42" r="4.4"><title>d1024 · 3.4712</title></circle>
+<path class="opt" d="M111.66 66.88m-5 -5 10 10m-10 0 10 -10"/>
+</g>
+<g class="bowl">
+<path class="trace" d="M54 100.23 Q215 133.49 376 92.21"/>
+<circle class="knot" cx="54" cy="100.36" r="4.4"><title>d512 · 3.2693</title></circle>
+<circle class="knot" cx="196.49" cy="114.5" r="4.4"><title>d768 · 3.2209</title></circle>
+<circle class="knot" cx="297.58" cy="108.65" r="4.4"><title>d1024 · 3.2409</title></circle>
+<circle class="knot" cx="376" cy="91.88" r="4.4"><title>d1280 · 3.2983</title></circle>
+<path class="opt" d="M197.67 115.07m-5 -5 10 10m-10 0 10 -10"/>
+</g>
+<g class="bowl chosen">
+<path class="trace" d="M54 124.95 Q215 178.92 376 160.59"/>
+<circle class="knot" cx="54" cy="125.2" r="4.4"><title>d512 · 3.1843</title></circle>
+<circle class="knot" cx="196.49" cy="157.48" r="4.4"><title>d768 · 3.0737</title></circle>
+<circle class="knot" cx="297.58" cy="166.67" r="4.4"><title>d1024 · 3.0422</title></circle>
+<circle class="knot" cx="376" cy="159.97" r="4.4"><title>d1280 · 3.0652</title></circle>
+<path class="opt" d="M294.36 165.23m-5 -5 10 10m-10 0 10 -10"/>
+</g>
+<g class="bowl">
+<path class="trace" d="M54 142.51 Q215 210.25 376 207.17"/>
+<circle class="knot" cx="54" cy="142.63" r="4.4"><title>d512 · 3.1246</title></circle>
+<circle class="knot" cx="196.49" cy="188.1" r="4.4"><title>d768 · 2.9688</title></circle>
+<circle class="knot" cx="297.58" cy="205.13" r="4.4"><title>d1024 · 2.9105</title></circle>
+<circle class="knot" cx="376" cy="206.89" r="4.4"><title>d1280 · 2.9045</title></circle>
+<path class="opt" d="M362 207.3m-5 -5 10 10m-10 0 10 -10"/>
+</g>
+<text x="218" y="259" text-anchor="middle">Width <tspan font-style="italic">d</tspan> (log scale)</text>
+</svg>
+<div class="sweep-readout" aria-live="polite" aria-atomic="true">
+<div><span>● Lowest measured loss</span><strong id="observed">d = 1,024</strong><span id="run">3.0422 · 7.30B tokens</span></div>
+<div><span>× Quadratic minimum</span><strong id="optimum">d ≈ 1,015</strong><span id="minimum">Fitted loss 3.0471</span></div>
+</div>
+</div>
+<figcaption><strong>Fig. 5.</strong> Each dot is a run. The cross marks the minimum of a quadratic in log width. Only three widths finished at 10¹⁸ FLOPs in this snapshot. Redrawn from <a href="https://github.com/marin-community/marin/blob/03a21ee/experiments/grug/moe/scaling_plots/isoflop_compare.py">Marin’s 15 runs</a> using the width fit in <a href="https://github.com/marin-community/marin/issues/6074">#6074</a>.</figcaption>
+<details><summary>Marin #6074 · Measured losses and fitted widths</summary>
+<div class="table-wrap"><table>
+<thead><tr><th>FLOPs</th><th>512</th><th>768</th><th>1,024</th><th>1,280</th><th>Fitted <var>d*</var></th><th>Fitted loss</th></tr></thead>
+<tbody>
+<tr><th scope="row">10¹⁸</th><td data-tokens="3771465728">3.3923</td><td data-tokens="1577058304">3.4021</td><td data-tokens="729808896">3.4712</td><td>—</td><td>603</td><td>3.3840</td></tr>
+<tr><th scope="row">3 × 10¹⁸</th><td data-tokens="11314135040">3.2693</td><td data-tokens="4730650624">3.2209</td><td data-tokens="2189426688">3.2409</td><td data-tokens="1301282816">3.2983</td><td>771</td><td>3.2189</td></tr>
+<tr><th scope="row">10¹⁹</th><td data-tokens="37717278720">3.1843</td><td data-tokens="15770583040">3.0737</td><td data-tokens="7298613248">3.0422</td><td data-tokens="4337434624">3.0652</td><td>1,015</td><td>3.0471</td></tr>
+<tr><th scope="row">3 × 10¹⁹</th><td data-tokens="113151836160">3.1246</td><td data-tokens="47314894848">2.9688</td><td data-tokens="21895315456">2.9105</td><td data-tokens="13014401024">2.9045</td><td>1,230</td><td>2.9031</td></tr>
+</tbody></table></div></details>
+</figure>
+<p>Consider 10¹⁹ FLOPs in Fig. 5. The lowest measured loss is at width <strong>1,024</strong> (7.30B tokens). Fitting a parabola through the four points puts the minimum at <strong>1,015</strong>. Repeating this procedure gives one estimate per budget. Marin <a href="https://github.com/marin-community/marin/issues/6074#issuecomment-4587469698">left out the smallest budget</a> because Muon seemed unusually strong there with just 1% warmup. The other three budgets gave the following <a href="https://github.com/marin-community/marin/issues/6074#issuecomment-4587487909">power law</a>.</p>
+<div class="eq"><math display="block"><msup><mi>d</mi><mo>∗</mo></msup><mo>(</mo><mi>C</mi><mo>)</mo><mo>=</mo><mn>0.137</mn><msup><mi>C</mi><mn>0.2033</mn></msup><mo>.</mo></math></div>
+<p>Plugging 10¹⁹ back in gives <strong>999</strong>. I find it helpful to keep these three “optimal widths” separate. The first is an observation, the second an interpolation within one budget, and the third an estimate from a fit across budgets. Only the last fit can suggest a width for a new budget.</p>
+</section>
+
+<section class="article-section">
+<h2 id="fitting"><span>1.6</span> Scaling law fitting</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://github.com/marin-community/marin/issues/4447">#4447 · MoE v16</a>
+<a href="https://arxiv.org/abs/2410.11840">A Hitchhiker’s Guide to Scaling Law Estimation</a>
+<a href="https://arxiv.org/abs/2203.15556">Chinchilla, §3.3</a></div></div>
+<p>The minimum in Fig. 5 has two coordinates. The <em>horizontal</em> coordinate gave the width in <a href="#isoflop">§1.5</a>. The <em>vertical</em> coordinate estimates the lowest loss achievable under the same recipe and budget. For a fixed <var>C</var>, the fitted curve is</p>
+<div class="eq"><math display="block"><mi>L</mi><mo>(</mo><mi>d</mi><mo>∣</mo><mi>C</mi><mo>)</mo><mo>=</mo><mi>a</mi><msup><mrow><mo>(</mo><mi>log</mi><mspace width="0.16em"/><mi>d</mi><mo>)</mo></mrow><mn>2</mn></msup><mo>+</mo><mi>b</mi><mspace width="0.16em"/><mi>log</mi><mspace width="0.16em"/><mi>d</mi><mo>+</mo><mi>c</mi><mo>.</mo></math></div>
+<p>Writing <var>x = ln d</var>, the minimum for <var>a &gt; 0</var> occurs at <var>x = −b/(2a)</var> with loss <var>c − b²/(4a)</var>. A flat minimum means the optimal width can be hard to pin down even when the loss is quite predictable.</p>
+<p>Fitting a power law to these minimum losses gives a forecast as a function of compute, where <var>L<sub>∞</sub></var> is the asymptotic loss.</p>
+<div class="eq"><math display="block"><msup><mi>L</mi><mo>∗</mo></msup><mo>(</mo><mi>C</mi><mo>)</mo><mo>=</mo><msub><mi>L</mi><mo>∞</mo></msub><mo>+</mo><mi>A</mi><msup><mi>C</mi><mrow><mo>−</mo><mi>α</mi></mrow></msup><mo>.</mo></math></div>
+<p>How sensitive is this forecast to the loss floor <var>L<sub>∞</sub></var>? In <a href="https://github.com/marin-community/marin/issues/4447#issuecomment-4225593039">Marin’s earlier MoE study</a>, expanding the fit from three budgets to six moved the 10²³-FLOP forecast from 2.157 to 2.226. Fixing the floor at 1.6 reduced this drift from 0.069 to 0.013.</p>
+<figure class="original">
+<div class="plot-frame"><a class="plot-link" href="https://marin.community/assets/openathena/assets/images/blog/pretraining-speedup/baseline-scaling-curve.png" target="_blank" rel="noopener" aria-label="Enlarge MoE loss forecasts and held-out runs" data-title="MoE loss forecasts and held-out runs"><img src="./baseline-scaling-curve.png" width="1385" height="826" alt="Six small-budget optima define the curve. At 10²¹ and 10²³ FLOPs, the two measured losses fall close to the forecasts." decoding="async" loading="lazy"></a></div>
+<figcaption><span><strong>Fig. 6.</strong> Marin MoE V1. Blue dots enter the fit. Gold dots are forecasts, crosses are measurements. <a href="https://marin.community/blog/2026/06/03/pretraining-speedup/">Marin, original Fig. 5</a>.</span><button type="button" hidden>Enlarge ↗</button></figcaption>
+</figure>
+<p>Marin measured a loss of 2.234. With all six budgets, the fixed floor gave 2.252 and the learned floor gave 2.226. I like this example because the more <em>stable</em> forecast turned out to be slightly less <em>accurate</em>.</p>
+<h3>Which runs enter the fit?</h3>
+<p>Keeping only the minima discards information about the cost of picking the wrong size. The third approach in Chinchilla (<a href="https://arxiv.org/abs/2203.15556">Hoffmann et al., 2022, §3.3</a>) fits all runs jointly, separating the contributions of model size and token count.</p>
+<div class="eq"><math display="block"><mi>L</mi><mo>(</mo><mi>N</mi><mo>,</mo><mi>D</mi><mo>)</mo><mo>=</mo><mi>E</mi><mo>+</mo><mfrac><mi>A</mi><msup><mi>N</mi><mi>α</mi></msup></mfrac><mo>+</mo><mfrac><mi>B</mi><msup><mi>D</mi><mi>β</mi></msup></mfrac><mo>.</mo></math></div>
+<p>Here <var>E</var> is the loss floor and <var>A</var> and <var>B</var> are fitted coefficients. The authors use Huber loss on the log-loss residuals to reduce the influence of outliers.</p>
+<p>Intermediate checkpoints can provide additional observations (<a href="https://arxiv.org/abs/2410.11840">Choshen et al., 2024, §6</a>). One caveat is the LR schedule. At the same token count, a long run may still be at peak LR while a shorter run has already cooled down.</p>
+</section>
+
+<section class="article-section">
+<h2 id="ladder"><span>1.7</span> Scaling ladder</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://marin.community/blog/2026/05/11/delphi/">Delphi</a>
+<a href="https://marin.community/research-notes/dense-hero-optimizer-ladder/">Dense optimizer ladder</a>
+<a href="https://github.com/marin-community/marin/blob/main/docs/recipes/add_scaling_heuristic.md">Add a scaling heuristic</a></div></div>
+<p>Back to the three diamonds in <a href="#pipeline">Fig. 1</a>. Each represents a larger run held out of the fit. Each budget needs both a loss forecast and a training configuration.</p>
+<div class="eq"><math display="block"><mi>C</mi><mo>⟶</mo><mo>(</mo><mi>N</mi><mo>,</mo><mi>D</mi><mo>,</mo><mi>d</mi><mo>,</mo><msub><mi>n</mi><mtext>layers</mtext></msub><mo>,</mo><mi>B</mi><mo>,</mo><mi>η</mi><mo>,</mo><msub><mi>β</mi><mn>2</mn></msub><mo>,</mo><mi>ϵ</mi><mo>,</mo><mo>…</mo><mo>)</mo></math></div>
+<p>For instance, rounding the predicted width and depth changes the FLOPs per token, so the token budget needs to be adjusted accordingly. The batch size then determines the step count. Once a rung has informed a change to the recipe, testing the revised recipe requires another held-out rung.</p>
+<p>There are two sources of uncertainty worth distinguishing in <a href="https://marin.community/blog/2026/05/11/delphi/">Delphi</a>.</p>
+<ul>
+<li><strong>Training variability.</strong> How much would the loss change with a different seed? Marin reported about 0.1% variation across three seeds at 10²¹ and 10²² FLOPs.</li>
+<li><strong>Uncertainty in the fit.</strong> How sensitive is the forecast to the seven circles in Fig. 1? Marin resampled those minima with replacement and refit the law. The 95% bootstrap interval widened from about ±0.5% at 10²¹ to ±4% at 10²³ FLOPs.</li>
+</ul>
+<h3>Does the ranking transfer?</h3>
+<p>A related use of a scaling ladder is to compare training recipes. In a <a href="https://marin.community/research-notes/dense-hero-optimizer-ladder/">separate dense ladder</a>, Marin compared four optimizers, matching the model shape, token count, data order and seed at each budget. The LR was tuned at the smallest budget and transferred to the larger ones.</p>
+<figure class="original">
+<div class="plot-frame"><a class="plot-link" href="https://marin.community/assets/images/research-notes/dense-hero-optimizer-ladder/paloma-by-budget.png" target="_blank" rel="noopener" aria-label="Enlarge Optimizer comparisons across seven budgets" data-title="Optimizer comparisons across seven budgets"><img src="./paloma-by-budget.png" width="1435" height="769" alt="Muon starts slightly below AdamW, crosses the zero line and ends above it. AdamH stays closer to AdamW on the larger runs." decoding="async" loading="lazy"></a></div>
+<figcaption><span><strong>Fig. 7.</strong> Final Paloma loss minus AdamW’s at each budget, in nats per token. Below zero beats AdamW. One seed. <a href="https://marin.community/research-notes/dense-hero-optimizer-ladder/">Marin, dense optimizer ladder</a>.</span><button type="button" hidden>Enlarge ↗</button></figcaption>
+</figure>
+<p>Muon won at the two smallest budgets and AdamW at the next five. What caught my attention was that three optimizers picked the largest LR multiplier in the grid. This brings me back to <a href="#tuning">§1.4</a>. <mark>How much of the ranking would survive retuning the LR at each scale?</mark></p>
+</section>
+
+<section class="article-section">
+<h2 id="ablation"><span>1.8</span> Ablation study</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://github.com/marin-community/marin/issues/8227">#8227 · Feature ablations</a>
+<a href="https://github.com/marin-community/marin/issues/5773">#5773 · LR sensitivity</a>
+<a href="https://github.com/marin-community/marin/issues/8073">#8073 · Output projection</a>
+<a href="https://marin.community/blog/2026/11/09/marin-535b-architecture/">Architecture decisions for Marin 535B-A23B</a></div></div>
+<p>A ladder compares recipes across budgets. An <strong>ablation</strong> asks how much a particular choice contributes to a recipe. Marin compared 17 variants of a width-768 model against a common baseline at the same training step.</p>
+<figure class="unified-media" id="d768">
+<div class="fig-title"><strong>Change one factor</strong><span>Marin · d768 · 10,617 steps</span></div>
+<div class="effect-table" role="table" aria-label="Marin’s feature ablations and their Paloma macro loss">
+<div role="row"><span role="columnheader">Change</span><span role="columnheader">Δ loss</span><span role="columnheader">Loss</span></div>
+<div role="row"><span role="rowheader">GQA → MHA</span><span role="cell"><i aria-hidden="true" style="--delta:-22.2%"></i>−0.0222</span><span role="cell">2.9985</span></div>
+<div role="row" class="ref"><span role="rowheader">Baseline</span><span role="cell"><i aria-hidden="true" style="--delta:0.0%"></i>0.0000</span><span role="cell">3.0208</span></div>
+<div role="row"><span role="rowheader">No attention gate</span><span role="cell"><i aria-hidden="true" style="--delta:5.7%"></i>+0.0057</span><span role="cell">3.0265</span></div>
+<div role="row"><span role="rowheader">No QK-norm</span><span role="cell"><i aria-hidden="true" style="--delta:7.4%"></i>+0.0074</span><span role="cell">3.0281</span></div>
+<div role="row"><span role="rowheader">512-token window</span><span role="cell"><i aria-hidden="true" style="--delta:12.7%"></i>+0.0127</span><span role="cell">3.0334</span></div>
+<div role="row"><span role="rowheader">128 experts</span><span role="cell"><i aria-hidden="true" style="--delta:28.6%"></i>+0.0286</span><span role="cell">3.0493</span></div>
+<div role="row"><span role="rowheader">No latent norm</span><span role="cell"><i aria-hidden="true" style="--delta:50.4%"></i>+0.0504</span><span role="cell">3.0711</span></div>
+</div>
+<figcaption><strong>Fig. 8.</strong> Selected runs from <a href="https://github.com/marin-community/marin/issues/8227">Marin #8227</a>. Bars show the change in dropless Paloma macro loss from the baseline at equal step count. Left is better. The run without logit z-loss was far off this scale (3.4263, Δ +0.4055). Deltas use Marin’s rounding.</figcaption>
+</figure>
+<p>Replacing grouped-query attention (GQA) with multi-head attention (MHA) reduced the loss from 3.0208 to 2.9985. How does this translate into the <a href="https://github.com/marin-community/marin/issues/8227#issuecomment-5310665092">reported 1.18×</a>? Inverting the <a href="#fitting">loss scaling law</a> with Marin’s floor of 1.6 and exponent of 0.0941 gives the ratio of compute budgets.</p>
+<div class="eq"><math display="block"><msup><mrow><mo>(</mo><mfrac><mrow><mn>3.0208</mn><mo>−</mo><mn>1.6</mn></mrow><mrow><mn>2.9985</mn><mo>−</mo><mn>1.6</mn></mrow></mfrac><mo>)</mo></mrow><mrow><mn>1</mn><mo>/</mo><mn>0.0941</mn></mrow></msup><mo>≈</mo><mn>1.18</mn><mo>.</mo></math></div>
+<p>Under that fit, the baseline would need about 18% more compute to reach the same loss. Actual training time also depends on the cost per step. At inference time, GQA saves cache space by sharing keys and values across query heads. <a href="https://marin.community/blog/2026/11/09/marin-535b-architecture/">Marin 535B-A23B</a> kept GQA.</p>
+<p>For <strong>hyperparameter ablations</strong>, the training trajectory can be as informative as the final loss. In <a href="https://github.com/marin-community/marin/issues/5773#issuecomment-4472910733">Marin’s embedding LR sweep</a>, raising the multiplier from 1.0 to 1.2 slightly improved the final loss at widths 768 and 1,024. Yet the <a href="https://github.com/marin-community/marin/issues/5773#issuecomment-4472958274">gradient traces</a> showed spikes about ten times as large. Marin eventually <a href="https://marin.community/blog/2026/11/09/marin-535b-architecture/">moved the embeddings out of the hyperball projection</a>.</p>
+<p>One failure was particularly easy to miss. In a separate width-1,024 run, the optimizer was supposed to preserve each weight matrix’s norm. In <a href="https://marin.community/blog/2026/11/09/marin-535b-architecture/">one update</a> the output head’s norm fell from 150.7 to 21.4. The total parameter norm changed by only 0.24%. Marin traced this to <a href="https://github.com/marin-community/marin/issues/8073#issuecomment-5230192126">a norm calculation across GPU shards</a>. After the fix, all 11 runs in the repeated sweep finished without a collapse.</p>
+<p>One last note on <strong>interaction effects</strong>. Does raising the LR have the same effect at two different values of weight decay? The difference between these two effects is the <em>difference-in-differences</em>. In a 2 × 2 table, changing one factor at a time fills in just three cells.</p>
+<p>The missing cell is the one where both settings change. The same issue comes up with the peak LR and the schedule. In <a href="#tuning">§1.4</a>, linear decay looked worse at the original peak LR and better after retuning.</p>
+</section>
+
+<section class="article-section">
+<h2 id="hero-run"><span>1.9</span> Hero run</h2>
+<div class="reading"><strong>Reading</strong><div><a href="https://marin.community/blog/2026/11/17/marin-mochi-pretraining-checkpoints/">Mochi checkpoints</a>
+<a href="https://marin.community/research-notes/mochi-uncheatable-forecast-repair/">Revisiting the Uncheatable forecast</a></div></div>
+<p>The <strong>hero run</strong> is the full-scale training run the ladder helped design. For Marin’s Mochi (535B-A23B), that meant 18.2 trillion tokens. I’d keep the original forecast next to the training curve. On the Uncheatable validation set, the forecast was too high at <em>all 46</em> checkpoints Marin evaluated during the 4K context phase.</p>
+</section>
+</article>
+<div class="preview-reading">Original notes by Liang Shan, expanded and edited with AI.</div>
+</main>
+<dialog id="plot-viewer" aria-labelledby="plot-title">
+  <div class="plot-toolbar"><strong id="plot-title"></strong>
+    <button id="plot-size" type="button" aria-pressed="false">Actual size</button>
+    <button id="plot-close" type="button" autofocus>Close ✕</button>
+  </div>
+  <div class="plot-scroll" tabindex="0"><img id="plot-image" alt=""></div>
+</dialog>
+{% include article-footer.html %}
+<script src="./ladder.js"></script>
+</body>
+</html>
